@@ -36,7 +36,7 @@
     "symfony/config": "8.1.*",
     "symfony/framework-bundle": "8.1.*",
     "symfony/runtime": "8.1.*",
-    "symfony/options-resolver": "8.1.*",
+    "symfony/options-resolver": "8.2.*",
     "chamber-orchestra/metadata-bundle": "8.1.*"
   },
   "require-dev": {
