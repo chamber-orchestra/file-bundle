@@ -14,10 +14,10 @@ namespace ChamberOrchestra\FileBundle\EventSubscriber;
 use ChamberOrchestra\FileBundle\Handler\Handler;
 use ChamberOrchestra\FileBundle\Mapping\Configuration\UploadableConfiguration;
 use ChamberOrchestra\FileBundle\Mapping\Helper\Behaviour;
+use ChamberOrchestra\FileBundle\Util\RealClass;
 use ChamberOrchestra\MetadataBundle\EventSubscriber\AbstractDoctrineListener;
 use ChamberOrchestra\MetadataBundle\Helper\MetadataArgs;
 use Doctrine\Bundle\DoctrineBundle\Attribute\AsDoctrineListener;
-use Doctrine\Common\Util\ClassUtils;
 use Doctrine\ORM\Event\OnFlushEventArgs;
 use Doctrine\ORM\Event\PostFlushEventArgs;
 use Doctrine\ORM\Event\PostLoadEventArgs;
@@ -53,7 +53,7 @@ class FileSubscriber extends AbstractDoctrineListener
     {
         $entity = $event->getObject();
         $em = $event->getObjectManager();
-        $className = ClassUtils::getClass($entity);
+        $className = RealClass::of($entity);
 
         if (false === ($this->uploadableClassCache[$className] ?? null)) {
             return;
@@ -81,7 +81,7 @@ class FileSubscriber extends AbstractDoctrineListener
         $uow = $em->getUnitOfWork();
 
         foreach ($this->iterateEntities($uow) as $entity) {
-            $className = ClassUtils::getClass($entity);
+            $className = RealClass::of($entity);
 
             if (false === ($this->uploadableClassCache[$className] ?? null)) {
                 continue;
@@ -192,7 +192,7 @@ class FileSubscriber extends AbstractDoctrineListener
         $uow = $em->getUnitOfWork();
         $changeSet = $uow->getEntityChangeSet($entity);
         $fields = \array_intersect($config->getMappedByFieldNames(), \array_keys($changeSet));
-        $class = $em->getClassMetadata(ClassUtils::getClass($entity));
+        $class = $em->getClassMetadata(RealClass::of($entity));
 
         foreach ($fields as $fieldName) {
             $this->handler->update($metadata, $entity, $fieldName);
