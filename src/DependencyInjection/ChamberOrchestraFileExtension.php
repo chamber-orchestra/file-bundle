@@ -104,7 +104,7 @@ final class ChamberOrchestraFileExtension extends ConfigurableExtension
     }
 
     /**
-     * @param array{driver: string, path: string, uri_prefix: string|null, enabled?: bool, bucket?: string|null, region?: string|null, endpoint?: string|null, path_style?: bool, credentials?: array{key: string, secret: string}, http?: array{connect_timeout: float, timeout: float}, retries?: array{mode: string, max_attempts: int}} $storage
+     * @param array{driver: string, path: string, uri_prefix: string|null, enabled?: bool, bucket?: string|null, region?: string|null, endpoint?: string|null, path_style?: bool, credentials?: array{key: string, secret: string}, http?: array{connect_timeout: float, timeout: float, forbid_reuse?: bool}, retries?: array{mode: string, max_attempts: int}} $storage
      */
     private function registerS3Storage(ContainerBuilder $container, string $serviceId, string $name, array $storage): void
     {
@@ -142,9 +142,13 @@ final class ChamberOrchestraFileExtension extends ConfigurableExtension
                 'timeout' => $storage['http']['timeout'],
                 // R-B7: never follow a redirect, so one SDK attempt is one transfer (S3RedirectGuard turns the 3xx into an error).
                 'allow_redirects' => false,
-                // R-B8: never reuse a connection, so Guzzle never re-sends on a dead reused one (errno 65); needs ext-curl.
-                'curl' => [\CURLOPT_FORBID_REUSE => true],
             ];
+
+            // R-B8: never reuse a connection, so Guzzle never re-sends on a dead reused one (errno 65); needs ext-curl.
+            // Independent of the timeouts: forbid_reuse: false keeps connections alive (default true).
+            if ($storage['http']['forbid_reuse'] ?? true) {
+                $clientArgs['http']['curl'] = [\CURLOPT_FORBID_REUSE => true];
+            }
         }
 
         if (isset($storage['retries'])) {

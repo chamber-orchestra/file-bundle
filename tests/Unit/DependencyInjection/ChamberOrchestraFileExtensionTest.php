@@ -128,6 +128,17 @@ class ChamberOrchestraFileExtensionTest extends TestCase
         ]], $client->getArguments());
     }
 
+    public function testTimeoutsDoNotImplyForbidReuse(): void
+    {
+        $http = self::HTTP + ['forbid_reuse' => false];
+        $client = self::scoresClient(self::load(['storages' => ['scores' => self::SCORES_S3 + ['http' => $http]]]));
+        $arguments = $client->getArgument(0);
+        \assert(\is_array($arguments));
+
+        self::assertSame(['connect_timeout' => 5.0, 'timeout' => 10.0, 'allow_redirects' => false], $arguments['http']);
+        self::assertSame([S3RedirectGuard::class, 'register'], $client->getConfigurator());
+    }
+
     public function testHttpAddsAllowRedirectsFalseAndRedirectGuard(): void
     {
         $client = self::scoresClient(self::load(['storages' => ['scores' => self::SCORES_S3 + ['http' => self::HTTP]]]));
