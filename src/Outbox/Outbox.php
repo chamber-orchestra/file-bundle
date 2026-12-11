@@ -40,6 +40,8 @@ final class Outbox implements ResetInterface
     private array $entities = [];
     /** @var array<int, Connection> */
     private array $written = [];
+    /** @var array<int, list<string>> row ids per connection, so entities of rolled-back rows are released */
+    private array $ids = [];
 
     public function __construct(
         private readonly Handler $handler,
@@ -59,6 +61,9 @@ final class Outbox implements ResetInterface
         $table->addColumn('storage', Types::STRING, ['length' => 255]);
         $table->addColumn('entity_class', Types::STRING, ['length' => 255]);
         $table->addColumn('path', Types::TEXT);
+        // 1 once the file left the storage: a retry (e.g. after a failing PostRemove listener) must not
+        // remove the path again, it may belong to a newer file by now
+        $table->addColumn('removed', Types::INTEGER, ['default' => 0]);
         $table->addColumn('attempts', Types::INTEGER, ['default' => 0]);
         $table->addColumn('available_at', Types::BIGINT, ['default' => 0]);
         $table->addColumn('locked_until', Types::BIGINT, ['default' => 0]);
@@ -81,6 +86,7 @@ final class Outbox implements ResetInterface
             'storage' => $storage,
             'entity_class' => $entityClass,
             'path' => $path,
+            'removed' => 0,
             'attempts' => 0,
             'available_at' => 0,
             'locked_until' => 0,
@@ -88,7 +94,8 @@ final class Outbox implements ResetInterface
         ]);
 
         $this->entities[$id] = $entity;
-        $this->written[\spl_object_id($connection)] = $connection;
+        $this->written[$key = \spl_object_id($connection)] = $connection;
+        $this->ids[$key][] = $id;
     }
 
     /**
@@ -108,6 +115,12 @@ final class Outbox implements ResetInterface
             } catch (\Throwable $e) {
                 // the transaction has committed: the rows stay for the next drain or the command
                 $this->logger?->error('File outbox could not be processed.', ['exception' => $e]);
+            } finally {
+                // rows of a rolled-back transaction never get drained: release their entities here
+                foreach ($this->ids[$key] ?? [] as $id) {
+                    unset($this->entities[$id]);
+                }
+                unset($this->ids[$key]);
             }
         }
     }
@@ -123,9 +136,9 @@ final class Outbox implements ResetInterface
         }
 
         $now ??= \time();
-        /** @var list<array{id: string, operation: string, storage: string, path: string, attempts: int|string}> $rows */
+        /** @var list<array{id: string, operation: string, storage: string, path: string, removed: int|string, attempts: int|string}> $rows */
         $rows = $connection->fetchAllAssociative(
-            'SELECT id, operation, storage, path, attempts FROM '.self::TABLE.' WHERE available_at <= ? AND locked_until <= ? ORDER BY created_at, id LIMIT '.$limit,
+            'SELECT id, operation, storage, path, removed, attempts FROM '.self::TABLE.' WHERE available_at <= ? AND locked_until <= ? ORDER BY created_at, id LIMIT '.$limit,
             [$now, $now],
         );
 
@@ -141,7 +154,7 @@ final class Outbox implements ResetInterface
             }
 
             try {
-                $this->process($row);
+                $this->process($row, $connection);
                 $connection->delete(self::TABLE, ['id' => $row['id']]);
                 ++$done;
             } catch (\Throwable $e) {
@@ -167,14 +180,15 @@ final class Outbox implements ResetInterface
 
     public function reset(): void
     {
+        $this->ids = [];
         $this->entities = [];
         $this->written = [];
     }
 
     /**
-     * @param array{id: string, operation: string, storage: string, path: string} $row
+     * @param array{id: string, operation: string, storage: string, path: string, removed: int|string} $row
      */
-    private function process(array $row): void
+    private function process(array $row, Connection $connection): void
     {
         if (self::ARCHIVE === $row['operation']) {
             $this->handler->archive($row['storage'], $row['path']);
@@ -182,9 +196,20 @@ final class Outbox implements ResetInterface
             return;
         }
 
+        if (1 === (int) $row['removed']) {
+            return;
+        }
+
         // pre/post remove events are dispatched only while the originating entity is still in memory
         if (null !== ($entity = $this->entities[$row['id']] ?? null)) {
-            $this->handler->remove($entity, $row['storage'], $row['path']);
+            $this->handler->remove(
+                $entity,
+                $row['storage'],
+                $row['path'],
+                static function () use ($connection, $row): void {
+                    $connection->update(self::TABLE, ['removed' => 1], ['id' => $row['id']]);
+                },
+            );
 
             return;
         }

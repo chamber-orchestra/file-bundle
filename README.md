@@ -727,7 +727,7 @@ MIT License. See [LICENSE](LICENSE) for details.
   ```sql
   CREATE TABLE chamber_file_outbox (
       id VARCHAR(32) NOT NULL, operation VARCHAR(16) NOT NULL, storage VARCHAR(255) NOT NULL,
-      entity_class VARCHAR(255) NOT NULL, path TEXT NOT NULL, attempts INT DEFAULT 0 NOT NULL,
+      entity_class VARCHAR(255) NOT NULL, path TEXT NOT NULL, removed INT DEFAULT 0 NOT NULL, attempts INT DEFAULT 0 NOT NULL,
       available_at BIGINT DEFAULT 0 NOT NULL, locked_until BIGINT DEFAULT 0 NOT NULL,
       created_at BIGINT NOT NULL, last_error TEXT DEFAULT NULL, PRIMARY KEY(id));
   CREATE INDEX idx_chamber_file_outbox_available ON chamber_file_outbox (available_at);
@@ -742,6 +742,10 @@ MIT License. See [LICENSE](LICENSE) for details.
 - **No overwrite**: S3 uploads send `If-None-Match: *`; on a taken key (HTTP 412/409) the name gets a random
   `_xxxxxxxx` suffix. The S3 service must support conditional writes (AWS S3 and recent MinIO do); a service that
   ignores the header cannot be protected. The file system storage reserves the name atomically.
+- **Cleanup retries are safe.** The outbox row records (`removed`) that the file already left the storage, so a retry
+  after a failing `PostRemoveEvent` listener never deletes a newer file that reused the name
+  (`OriginNamingStrategy`). `FileSystemStorage::remove()` now throws when `unlink` fails (a missing file still returns
+  `false`), so the outbox retries instead of dropping the row and orphaning the file.
 - `http.forbid_reuse` (default `true`, the previous behaviour) separates connection reuse from the timeouts.
 - `FileSubscriber` takes the `Outbox` as its second constructor argument and `Handler` an optional list of storages
   allowed to publish active content as its fourth.

@@ -109,7 +109,10 @@ class Handler
         $this->dispatcher->dispatch(new PostUploadEvent($object, $file, $fieldName));
     }
 
-    public function remove(object $entity, string $storageName, ?string $relativePath): void
+    /**
+     * @param (callable(): void)|null $afterRemove called once the storage no longer holds the file, before PostRemoveEvent
+     */
+    public function remove(object $entity, string $storageName, ?string $relativePath, ?callable $afterRemove = null): void
     {
         if (null === $relativePath) {
             return;
@@ -122,6 +125,9 @@ class Handler
 
         $this->dispatcher->dispatch(new PreRemoveEvent($entity, $relativePath, $resolvedPath, $resolvedUri));
         $storage->remove($resolvedPath);
+        if (null !== $afterRemove) {
+            $afterRemove();
+        }
         $this->dispatcher->dispatch(new PostRemoveEvent($entity, $relativePath, $resolvedPath, $resolvedUri));
     }
 

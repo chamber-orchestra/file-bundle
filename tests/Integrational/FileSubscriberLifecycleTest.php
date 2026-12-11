@@ -11,6 +11,7 @@ declare(strict_types=1);
 
 namespace Tests\Integrational;
 
+use ChamberOrchestra\FileBundle\Events\PostRemoveEvent;
 use ChamberOrchestra\FileBundle\Model\File;
 use ChamberOrchestra\FileBundle\Outbox\Outbox;
 use ChamberOrchestra\FileBundle\Storage\StorageInterface;
@@ -23,6 +24,7 @@ use Symfony\Component\HttpFoundation\File\UploadedFile;
 use Tests\Fixtures\Entity\NonUploadableEntity;
 use Tests\Fixtures\Entity\UploadableEntity;
 use Tests\Fixtures\Entity\UploadableKeepEntity;
+use Tests\Fixtures\Entity\UploadableOriginEntity;
 
 class FileSubscriberLifecycleTest extends KernelTestCase
 {
@@ -185,12 +187,12 @@ class FileSubscriberLifecycleTest extends KernelTestCase
         self::assertSame('test', $loaded->getName());
     }
 
-    private function persistWithFile(string $content, string $name = 'original.txt'): UploadableEntity
+    private function persistWithFile(string $content, string $name = 'original.txt', string $class = UploadableEntity::class): UploadableEntity|UploadableOriginEntity
     {
         $tmpFile = \tempnam(\sys_get_temp_dir(), 'upload');
         \file_put_contents($tmpFile, $content);
 
-        $entity = new UploadableEntity();
+        $entity = new $class();
         $entity->setFile(new UploadedFile($tmpFile, $name, 'text/plain', null, true));
         $this->em->persist($entity);
         $this->em->flush();
@@ -198,11 +200,11 @@ class FileSubscriberLifecycleTest extends KernelTestCase
         return $entity;
     }
 
-    private function replaceFile(UploadableEntity $entity, string $content): void
+    private function replaceFile(UploadableEntity|UploadableOriginEntity $entity, string $content, string $name = 'replacement.txt'): void
     {
         $tmpFile = \tempnam(\sys_get_temp_dir(), 'upload');
         \file_put_contents($tmpFile, $content);
-        $entity->setFile(new UploadedFile($tmpFile, 'replacement.txt', 'text/plain', null, true));
+        $entity->setFile(new UploadedFile($tmpFile, $name, 'text/plain', null, true));
     }
 
     private function outboxRows(): int
@@ -389,6 +391,50 @@ class FileSubscriberLifecycleTest extends KernelTestCase
         self::assertSame(1, $outbox->drain($this->em->getConnection(), \time() + 86400));
         self::assertFileDoesNotExist($oldFullPath);
         self::assertSame(0, $this->outboxRows());
+    }
+
+    public function testRetriedCleanupDoesNotDeleteANewerFileThatReusedTheName(): void
+    {
+        $entity = $this->persistWithFile('original', 'doc.pdf', UploadableOriginEntity::class);
+        $oldPath = $entity->getFilePath();
+
+        $dispatcher = self::getContainer()->get('event_dispatcher');
+        $fail = true;
+        $dispatcher->addListener(PostRemoveEvent::class, static function () use (&$fail): void {
+            if ($fail) {
+                throw new \RuntimeException('listener down');
+            }
+        });
+
+        $this->replaceFile($entity, 'new', 'other.pdf');
+        $this->em->flush();
+        // the old file is gone, the PostRemove listener threw: the row stays for retry
+        self::assertFileDoesNotExist($this->uploadPath.$oldPath);
+        self::assertSame(1, $this->outboxRows());
+
+        // another upload takes the freed name
+        $other = $this->persistWithFile('newer', 'doc.pdf', UploadableOriginEntity::class);
+        self::assertSame($oldPath, $other->getFilePath());
+
+        $fail = false;
+        self::getContainer()->get(Outbox::class)->drain($this->em->getConnection(), \time() + 86400);
+
+        self::assertFileExists($this->uploadPath.$oldPath, 'the retry must not delete the newer file');
+        self::assertSame(0, $this->outboxRows());
+    }
+
+    public function testRolledBackRowsAreForgottenByTheOutbox(): void
+    {
+        $entity = $this->persistWithFile('original');
+        $outbox = self::getContainer()->get(Outbox::class);
+
+        $this->em->beginTransaction();
+        $this->replaceFile($entity, 'new');
+        $this->em->flush();
+        $this->em->rollback();
+        $outbox->drainWritten();
+
+        self::assertSame([], (new \ReflectionProperty($outbox, 'entities'))->getValue($outbox));
     }
 
     private function removeDirectory(string $dir): void
