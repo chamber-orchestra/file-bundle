@@ -50,6 +50,23 @@ class FileSystemStorageTest extends TestCase
         self::assertFileExists($this->uploadPath.'/renamed.txt');
     }
 
+    public function testUploadNeverOverwritesAnExistingFile(): void
+    {
+        \file_put_contents($this->uploadPath.'/doc.pdf', 'first');
+        $tmpFile = $this->uploadPath.'/source.txt';
+        \file_put_contents($tmpFile, 'second');
+
+        // a naming strategy that lost the race: it hands out a name that is already taken
+        $namingStrategy = $this->createMock(NamingStrategyInterface::class);
+        $namingStrategy->method('name')->willReturn('doc.pdf');
+
+        $relativePath = $this->storage->upload(new File($tmpFile), $namingStrategy);
+
+        self::assertMatchesRegularExpression('#^/doc_[0-9a-f]{8}\.pdf$#', $relativePath);
+        self::assertSame('first', \file_get_contents($this->uploadPath.'/doc.pdf'));
+        self::assertSame('second', \file_get_contents($this->uploadPath.$relativePath));
+    }
+
     public function testUploadWithEmptyPrefix(): void
     {
         $tmpFile = $this->uploadPath.'/source.txt';

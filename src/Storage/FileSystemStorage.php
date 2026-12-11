@@ -41,7 +41,25 @@ readonly class FileSystemStorage implements StorageInterface
             throw new RuntimeException(\sprintf('Invalid filename "%s" returned by naming strategy "%s". Filenames must not contain directory separators or "..".', $name, $namingStrategy::class));
         }
 
-        $file->move($uploadPath, $name);
+        // Reserve the name atomically (exclusive create): file_exists() in a naming strategy cannot
+        // close the race between two concurrent uploads of the same name.
+        for ($attempt = 0; false === ($reservation = @\fopen($uploadPath.'/'.$name, 'x')); ++$attempt) {
+            if ($attempt >= 5 || !\file_exists($uploadPath.'/'.$name)) {
+                throw new RuntimeException(\sprintf('Cannot reserve the file name "%s" in "%s".', $name, $uploadPath));
+            }
+            $extension = \pathinfo($name, \PATHINFO_EXTENSION);
+            $base = '' !== $extension ? \substr($name, 0, -\strlen($extension) - 1) : $name;
+            $name = \preg_replace('/_[0-9a-f]{8}$/', '', $base).'_'.\bin2hex(\random_bytes(4)).('' !== $extension ? '.'.$extension : '');
+        }
+        \fclose($reservation);
+
+        try {
+            $file->move($uploadPath, $name);
+        } catch (\Throwable $e) {
+            @\unlink($uploadPath.'/'.$name);
+
+            throw $e;
+        }
 
         return $prefix.'/'.$name;
     }

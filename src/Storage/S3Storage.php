@@ -19,6 +19,8 @@ use Symfony\Component\HttpFoundation\File\File;
 
 readonly class S3Storage implements StorageInterface
 {
+    private const int MAX_NAME_COLLISIONS = 5;
+
     private string $bucket;
     private ?string $uriPrefix;
 
@@ -42,12 +44,12 @@ readonly class S3Storage implements StorageInterface
     {
         $prefix = '' !== $prefix ? '/'.\trim($prefix, '/') : '';
         $name = $namingStrategy->name($file);
-        $key = \ltrim($prefix.'/'.$name, '/');
 
         $params = [
             'Bucket' => $this->bucket,
-            'Key' => $key,
             'SourceFile' => $file->getRealPath(),
+            // never replace an existing object: the write succeeds only if the key is free
+            'IfNoneMatch' => '*',
         ];
 
         $mimeType = $file->getMimeType();
@@ -55,13 +57,35 @@ readonly class S3Storage implements StorageInterface
             $params['ContentType'] = $mimeType;
         }
 
-        try {
-            $this->client->putObject($params);
-        } catch (S3Exception $e) {
-            throw new RuntimeException(\sprintf('Failed to upload file to S3 bucket "%s" with key "%s": %s', $this->bucket, $key, $e->getMessage()), 0, $e);
-        }
+        for ($attempt = 0;; ++$attempt) {
+            $key = \ltrim($prefix.'/'.$name, '/');
 
-        return $prefix.'/'.$name;
+            try {
+                $this->client->putObject($params + ['Key' => $key]);
+
+                return $prefix.'/'.$name;
+            } catch (S3Exception $e) {
+                // 412: the key exists; 409: a concurrent write of the same key is in flight. Take another key.
+                $taken = \in_array($e->getAwsErrorCode(), ['PreconditionFailed', 'ConditionalRequestConflict'], true);
+                if ($taken && $attempt < self::MAX_NAME_COLLISIONS) {
+                    $name = $this->uniqueName($name);
+
+                    continue;
+                }
+
+                throw new RuntimeException(\sprintf('Failed to upload file to S3 bucket "%s" with key "%s": %s', $this->bucket, $key, $e->getMessage()), 0, $e);
+            }
+        }
+    }
+
+    private function uniqueName(string $name): string
+    {
+        $extension = \pathinfo($name, \PATHINFO_EXTENSION);
+        $base = '' !== $extension ? \substr($name, 0, -\strlen($extension) - 1) : $name;
+        // drop the suffix of a previous collision so names do not grow
+        $base = \preg_replace('/_[0-9a-f]{8}$/', '', $base) ?? $base;
+
+        return $base.'_'.\bin2hex(\random_bytes(4)).('' !== $extension ? '.'.$extension : '');
     }
 
     public function remove(string $resolvedPath): bool
