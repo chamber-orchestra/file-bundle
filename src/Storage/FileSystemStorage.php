@@ -67,7 +67,16 @@ readonly class FileSystemStorage implements StorageInterface
 
     public function remove(string $resolvedPath): bool
     {
-        return \file_exists($resolvedPath) && \unlink($resolvedPath);
+        if (!\file_exists($resolvedPath) && !\is_link($resolvedPath)) {
+            return false;
+        }
+
+        // a failed unlink must not look like "already gone": the outbox would drop the row and orphan the file
+        if (!@\unlink($resolvedPath)) {
+            throw new RuntimeException(\sprintf('Cannot remove the file "%s".', $resolvedPath));
+        }
+
+        return true;
     }
 
     public function resolvePath(string $path): string

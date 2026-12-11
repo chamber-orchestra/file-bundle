@@ -105,6 +105,16 @@ class FileSystemStorageTest extends TestCase
         self::assertFileDoesNotExist($filePath);
     }
 
+    public function testRemoveThrowsWhenUnlinkFails(): void
+    {
+        // a directory cannot be unlinked, whatever the uid (tests may run as root)
+        $dir = $this->uploadPath.'/not-a-file';
+        \mkdir($dir);
+
+        $this->expectException(RuntimeException::class);
+        $this->storage->remove($dir);
+    }
+
     public function testRemoveReturnsFalseForNonExistent(): void
     {
         self::assertFalse($this->storage->remove($this->uploadPath.'/nonexistent.txt'));

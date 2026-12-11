@@ -28,7 +28,8 @@ interface StorageInterface
     public function upload(File $file, NamingStrategyInterface $namingStrategy, string $prefix = ''): string;
 
     /**
-     * Removes the files associated with the given mapping.
+     * Removes the files associated with the given mapping. Returns false when it was already gone; a removal that
+     * fails must throw so that the caller (the outbox) retries instead of treating the file as removed.
      */
     public function remove(string $resolvedPath): bool;
 
