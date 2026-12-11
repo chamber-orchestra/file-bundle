@@ -42,9 +42,9 @@ class TestKernel extends Kernel
             ]);
 
             $container->loadFromExtension('doctrine', [
+                // FILE_TEST_DB_URL selects another platform (e.g. a dedicated PostgreSQL database)
                 'dbal' => [
-                    'driver' => 'pdo_sqlite',
-                    'url' => 'sqlite:///:memory:',
+                    'url' => \getenv('FILE_TEST_DB_URL') ?: 'sqlite:///:memory:',
                 ],
                 'orm' => [
                     'auto_mapping' => false,

@@ -14,13 +14,17 @@ namespace ChamberOrchestra\FileBundle\EventSubscriber;
 use ChamberOrchestra\FileBundle\Handler\Handler;
 use ChamberOrchestra\FileBundle\Mapping\Configuration\UploadableConfiguration;
 use ChamberOrchestra\FileBundle\Mapping\Helper\Behaviour;
+use ChamberOrchestra\FileBundle\Outbox\Outbox;
 use ChamberOrchestra\FileBundle\Util\RealClass;
 use ChamberOrchestra\MetadataBundle\EventSubscriber\AbstractDoctrineListener;
 use ChamberOrchestra\MetadataBundle\Helper\MetadataArgs;
 use Doctrine\Bundle\DoctrineBundle\Attribute\AsDoctrineListener;
+use Doctrine\ORM\Event\OnClearEventArgs;
 use Doctrine\ORM\Event\OnFlushEventArgs;
 use Doctrine\ORM\Event\PostFlushEventArgs;
 use Doctrine\ORM\Event\PostLoadEventArgs;
+use Doctrine\ORM\Event\PostRemoveEventArgs;
+use Doctrine\ORM\Event\PostUpdateEventArgs;
 use Doctrine\ORM\Event\PreFlushEventArgs;
 use Doctrine\ORM\Events;
 use Doctrine\Persistence\Proxy;
@@ -29,12 +33,18 @@ use Doctrine\Persistence\Proxy;
 #[AsDoctrineListener(Events::preFlush)]
 #[AsDoctrineListener(Events::onFlush)]
 #[AsDoctrineListener(Events::postFlush)]
+#[AsDoctrineListener(Events::postUpdate)]
+#[AsDoctrineListener(Events::postRemove)]
+#[AsDoctrineListener(Events::onClear)]
 class FileSubscriber extends AbstractDoctrineListener
 {
-    /** @var array<int, array{object, string, array<string, string>}> */
-    private array $pendingRemove = [];
-    /** @var array<int, array{object, string, array<string, string>}> */
-    private array $pendingArchive = [];
+    /**
+     * Cleanup collected by onFlush and written to the outbox inside the flush transaction
+     * (postUpdate/postRemove). Never survives the flush that collected it.
+     *
+     * @var array<int, array{object, string, string, array<string, string>}> [entity, operation, storageName, paths]
+     */
+    private array $pending = [];
 
     /**
      * Caches which entity classes are uploadable to avoid repeated metadata lookups.
@@ -45,7 +55,7 @@ class FileSubscriber extends AbstractDoctrineListener
      */
     private array $uploadableClassCache = [];
 
-    public function __construct(private readonly Handler $handler)
+    public function __construct(private readonly Handler $handler, private readonly Outbox $outbox)
     {
     }
 
@@ -76,6 +86,9 @@ class FileSubscriber extends AbstractDoctrineListener
 
     public function preFlush(PreFlushEventArgs $args): void
     {
+        // whatever an earlier, failed flush left behind must never reach this one
+        $this->pending = [];
+
         $em = $args->getObjectManager();
 
         $uow = $em->getUnitOfWork();
@@ -150,33 +163,44 @@ class FileSubscriber extends AbstractDoctrineListener
         }
     }
 
+    public function onClear(OnClearEventArgs $args): void
+    {
+        $this->pending = [];
+    }
+
+    public function postUpdate(PostUpdateEventArgs $args): void
+    {
+        $this->enqueue($args->getObject(), $args->getObjectManager()->getConnection());
+    }
+
+    public function postRemove(PostRemoveEventArgs $args): void
+    {
+        $this->enqueue($args->getObject(), $args->getObjectManager()->getConnection());
+    }
+
+    /**
+     * The flush transaction has committed here, or the outer one is still open: only a connection
+     * outside a transaction is drained, the rest is handled once the outer transaction committed.
+     */
     public function postFlush(PostFlushEventArgs $args): void
     {
-        $pendingRemove = $this->pendingRemove;
-        $this->pendingRemove = [];
+        $this->pending = [];
+        $this->outbox->drainWritten();
+    }
 
-        $pendingArchive = $this->pendingArchive;
-        $this->pendingArchive = [];
-
-        foreach ($pendingRemove as [$entity, $storageName, $fields]) {
-            foreach ($fields as $relativePath) {
-                try {
-                    $this->handler->remove($entity, $storageName, $relativePath);
-                } catch (\Throwable) {
-                    // Individual file removal failures must not abort remaining removals.
-                    // The database transaction already succeeded at this point.
-                }
-            }
+    private function enqueue(object $entity, \Doctrine\DBAL\Connection $connection): void
+    {
+        $id = \spl_object_id($entity);
+        if (!isset($this->pending[$id])) {
+            return;
         }
 
-        foreach ($pendingArchive as [$entity, $storageName, $fields]) {
-            foreach ($fields as $relativePath) {
-                try {
-                    $this->handler->archive($storageName, $relativePath);
-                } catch (\Throwable) {
-                    // Individual archive failures must not abort remaining operations.
-                }
-            }
+        [, $operation, $storageName, $paths] = $this->pending[$id];
+        unset($this->pending[$id]);
+
+        $class = RealClass::of($entity);
+        foreach ($paths as $relativePath) {
+            $this->outbox->enqueue($connection, $operation, $storageName, $entity, $class, $relativePath);
         }
     }
 
@@ -255,12 +279,10 @@ class FileSubscriber extends AbstractDoctrineListener
             $paths[$field] = $old;
         }
 
-        $entry = [$entity, $config->getStorage(), $paths];
-
-        match ($behaviour) {
-            Behaviour::Remove => $this->pendingRemove[\spl_object_id($entity)] = $entry,
-            Behaviour::Archive => $this->pendingArchive[\spl_object_id($entity)] = $entry,
-        };
+        $this->pending[\spl_object_id($entity)] = [$entity, match ($behaviour) {
+            Behaviour::Remove => Outbox::REMOVE,
+            Behaviour::Archive => Outbox::ARCHIVE,
+        }, $config->getStorage(), $paths];
     }
 
     private function doRemove(MetadataArgs $args): void
@@ -289,11 +311,9 @@ class FileSubscriber extends AbstractDoctrineListener
             $paths[$field] = $relativePath;
         }
 
-        $entry = [$entity, $config->getStorage(), $paths];
-
-        match ($behaviour) {
-            Behaviour::Remove => $this->pendingRemove[\spl_object_id($entity)] = $entry,
-            Behaviour::Archive => $this->pendingArchive[\spl_object_id($entity)] = $entry,
-        };
+        $this->pending[\spl_object_id($entity)] = [$entity, match ($behaviour) {
+            Behaviour::Remove => Outbox::REMOVE,
+            Behaviour::Archive => Outbox::ARCHIVE,
+        }, $config->getStorage(), $paths];
     }
 }

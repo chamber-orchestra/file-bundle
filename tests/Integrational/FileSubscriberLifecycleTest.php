@@ -12,7 +12,11 @@ declare(strict_types=1);
 namespace Tests\Integrational;
 
 use ChamberOrchestra\FileBundle\Model\File;
+use ChamberOrchestra\FileBundle\Outbox\Outbox;
+use ChamberOrchestra\FileBundle\Storage\StorageInterface;
+use ChamberOrchestra\FileBundle\Storage\StorageResolver;
 use Doctrine\ORM\EntityManagerInterface;
+use Doctrine\ORM\Events;
 use Doctrine\ORM\Tools\SchemaTool;
 use Symfony\Bundle\FrameworkBundle\Test\KernelTestCase;
 use Symfony\Component\HttpFoundation\File\UploadedFile;
@@ -179,6 +183,182 @@ class FileSubscriberLifecycleTest extends KernelTestCase
         $loaded = $this->em->find(NonUploadableEntity::class, $entity->getId());
         self::assertNotNull($loaded);
         self::assertSame('test', $loaded->getName());
+    }
+
+    private function persistWithFile(string $content, string $name = 'original.txt'): UploadableEntity
+    {
+        $tmpFile = \tempnam(\sys_get_temp_dir(), 'upload');
+        \file_put_contents($tmpFile, $content);
+
+        $entity = new UploadableEntity();
+        $entity->setFile(new UploadedFile($tmpFile, $name, 'text/plain', null, true));
+        $this->em->persist($entity);
+        $this->em->flush();
+
+        return $entity;
+    }
+
+    private function replaceFile(UploadableEntity $entity, string $content): void
+    {
+        $tmpFile = \tempnam(\sys_get_temp_dir(), 'upload');
+        \file_put_contents($tmpFile, $content);
+        $entity->setFile(new UploadedFile($tmpFile, 'replacement.txt', 'text/plain', null, true));
+    }
+
+    private function outboxRows(): int
+    {
+        return (int) $this->em->getConnection()->fetchOne('SELECT COUNT(*) FROM chamber_file_outbox');
+    }
+
+    public function testRollbackOfOuterTransactionKeepsOldFile(): void
+    {
+        $entity = $this->persistWithFile('original');
+        $oldFullPath = $this->uploadPath.$entity->getFilePath();
+
+        $this->em->beginTransaction();
+        $this->replaceFile($entity, 'new');
+        $this->em->flush();
+        // still inside the outer transaction: the old file must not be touched
+        self::assertFileExists($oldFullPath);
+        $this->em->rollback();
+
+        self::assertFileExists($oldFullPath);
+        self::assertSame(0, $this->outboxRows(), 'rolled-back transaction leaves no pending cleanup');
+
+        // a later unrelated flush must not delete the old file (no stale pending operations)
+        $other = new NonUploadableEntity();
+        $other->setName('x');
+        $this->em->persist($other);
+        $this->em->flush();
+        self::assertFileExists($oldFullPath);
+    }
+
+    public function testCommitOfOuterTransactionAllowsCleanup(): void
+    {
+        $entity = $this->persistWithFile('original');
+        $oldFullPath = $this->uploadPath.$entity->getFilePath();
+
+        $this->em->beginTransaction();
+        $this->replaceFile($entity, 'new');
+        $this->em->flush();
+        self::assertFileExists($oldFullPath);
+        $this->em->commit();
+
+        self::assertSame(1, $this->outboxRows());
+        $outbox = self::getContainer()->get(Outbox::class);
+        self::assertSame(1, $outbox->drain($this->em->getConnection()));
+
+        self::assertFileDoesNotExist($oldFullPath);
+        self::assertSame(0, $this->outboxRows());
+        // repeated processing is safe
+        self::assertSame(0, $outbox->drain($this->em->getConnection()));
+    }
+
+    public function testFailedFlushLeavesNoStalePendingOperations(): void
+    {
+        $entity = $this->persistWithFile('original');
+        $oldFullPath = $this->uploadPath.$entity->getFilePath();
+
+        $listener = new class {
+            public bool $fail = true;
+
+            public function postUpdate(): void
+            {
+                if ($this->fail) {
+                    throw new \RuntimeException('boom');
+                }
+            }
+        };
+        $this->em->getEventManager()->addEventListener(Events::postUpdate, $listener);
+
+        $this->replaceFile($entity, 'new');
+        try {
+            $this->em->flush();
+            self::fail('flush must fail');
+        } catch (\RuntimeException) {
+        }
+        $listener->fail = false;
+
+        self::assertFileExists($oldFullPath);
+        self::assertSame(0, $this->outboxRows());
+
+        // a failed flush closes the EntityManager: continue with a fresh one
+        $this->em = self::getContainer()->get('doctrine')->resetManager();
+
+        $other = new NonUploadableEntity();
+        $other->setName('x');
+        $this->em->persist($other);
+        $this->em->flush();
+        self::assertFileExists($oldFullPath);
+    }
+
+    public function testStorageFailureIsRetried(): void
+    {
+        $entity = $this->persistWithFile('original');
+        $oldPath = $entity->getFilePath();
+        $oldFullPath = $this->uploadPath.$oldPath;
+
+        $resolver = self::getContainer()->get(StorageResolver::class);
+        $real = $resolver->get('default');
+        $resolver->add('default', new class($real) implements StorageInterface {
+            public bool $failing = true;
+
+            public function __construct(private readonly StorageInterface $inner)
+            {
+            }
+
+            public function upload(\Symfony\Component\HttpFoundation\File\File $file, \ChamberOrchestra\FileBundle\NamingStrategy\NamingStrategyInterface $namingStrategy, string $prefix = ''): string
+            {
+                return $this->inner->upload($file, $namingStrategy, $prefix);
+            }
+
+            public function remove(string $resolvedPath): bool
+            {
+                if ($this->failing) {
+                    $this->failing = false;
+                    throw new \RuntimeException('storage down');
+                }
+
+                return $this->inner->remove($resolvedPath);
+            }
+
+            public function resolvePath(string $path): string
+            {
+                return $this->inner->resolvePath($path);
+            }
+
+            public function resolveRelativePath(string $path, string $prefix = ''): string
+            {
+                return $this->inner->resolveRelativePath($path, $prefix);
+            }
+
+            public function resolveUri(string $path): ?string
+            {
+                return $this->inner->resolveUri($path);
+            }
+
+            public function download(string $relativePath, string $targetPath): void
+            {
+                $this->inner->download($relativePath, $targetPath);
+            }
+        });
+
+        $this->replaceFile($entity, 'new');
+        $this->em->flush();
+
+        // storage failed: the file survives, the operation is kept for retry and the error recorded
+        self::assertFileExists($oldFullPath);
+        self::assertSame(1, $this->outboxRows());
+        $row = $this->em->getConnection()->fetchAssociative('SELECT attempts, last_error FROM chamber_file_outbox');
+        self::assertSame(1, (int) $row['attempts']);
+        self::assertStringContainsString('storage down', (string) $row['last_error']);
+
+        $outbox = self::getContainer()->get(Outbox::class);
+        // not due yet (backoff)
+        self::assertSame(0, $outbox->drain($this->em->getConnection()));
+        self::assertSame(1, $outbox->drain($this->em->getConnection(), \time() + 86400));
+        self::assertFileDoesNotExist($oldFullPath);
+        self::assertSame(0, $this->outboxRows());
     }
 
     private function removeDirectory(string $dir): void

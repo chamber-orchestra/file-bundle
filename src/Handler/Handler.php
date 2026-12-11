@@ -137,10 +137,37 @@ class Handler
             \mkdir($archiveDir, 0755, true);
         }
 
-        $storage->download($relativePath, $archiveTarget);
+        $partial = $archiveTarget.'.'.\bin2hex(\random_bytes(4)).'.part';
 
-        $resolvedPath = $storage->resolvePath($relativePath);
-        $storage->remove($resolvedPath);
+        try {
+            $storage->download($relativePath, $partial);
+        } catch (\Throwable $e) {
+            // the SDK may leave a partial body or an error answer behind
+            @\unlink($partial);
+
+            // A previous run may have archived the file and removed the source before failing/crashing;
+            // the archive then exists and removing the (possibly missing) source completes the retry.
+            if (!\is_file($archiveTarget)) {
+                throw $e;
+            }
+        }
+
+        if (\is_file($partial) && !\rename($partial, $archiveTarget)) {
+            @\unlink($partial);
+
+            throw new RuntimeException(\sprintf('Failed to move the archived file to "%s".', $archiveTarget));
+        }
+
+        $storage->remove($storage->resolvePath($relativePath));
+    }
+
+    /**
+     * Removes a file without dispatching events (the owning entity is unavailable, e.g. on an outbox retry).
+     */
+    public function discard(string $storageName, string $relativePath): void
+    {
+        $storage = $this->storageResolver->get($storageName);
+        $storage->remove($storage->resolvePath($relativePath));
     }
 
     public function inject(ExtensionMetadataInterface $metadata, object $object, string $fieldName): void

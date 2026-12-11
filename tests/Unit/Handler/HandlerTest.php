@@ -305,4 +305,28 @@ class HandlerTest extends TestCase
 
         $this->handler->remove(new \stdClass(), 'default', null);
     }
+
+    public function testArchiveIsIdempotentAndLeavesNoPartialFiles(): void
+    {
+        $root = \sys_get_temp_dir().'/file_bundle_archive_idem_'.\bin2hex(\random_bytes(4));
+        \mkdir($root.'/store', 0777, true);
+        \file_put_contents($root.'/store/a.txt', 'payload');
+
+        $resolver = new StorageResolver();
+        $resolver->add('default', new \ChamberOrchestra\FileBundle\Storage\FileSystemStorage($root.'/store'));
+        $handler = new Handler($resolver, $this->dispatcher, $root.'/archive');
+
+        $handler->archive('default', '/a.txt');
+        self::assertSame('payload', \file_get_contents($root.'/archive/a.txt'));
+        self::assertFileDoesNotExist($root.'/store/a.txt');
+
+        // retry after the source is gone: the archive is kept, nothing fails
+        $handler->archive('default', '/a.txt');
+        self::assertSame('payload', \file_get_contents($root.'/archive/a.txt'));
+        self::assertSame(['.', '..', 'a.txt'], \scandir($root.'/archive'));
+
+        // never archived and gone: a real failure
+        $this->expectException(RuntimeException::class);
+        $handler->archive('default', '/missing.txt');
+    }
 }
