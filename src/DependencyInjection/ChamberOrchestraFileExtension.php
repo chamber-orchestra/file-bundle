@@ -37,7 +37,7 @@ final class ChamberOrchestraFileExtension extends ConfigurableExtension
         $loader = new PhpFileLoader($container, new FileLocator(__DIR__.'/../Resources/config'));
         $loader->load('services.php');
 
-        /** @var array<string, array{driver: string, path: string, uri_prefix: string|null, enabled?: bool, bucket?: string|null, region?: string|null, endpoint?: string|null}> $storages */
+        /** @var array<string, array{driver: string, path: string, uri_prefix: string|null, enabled?: bool, allow_active_content?: bool, bucket?: string|null, region?: string|null, endpoint?: string|null}> $storages */
         $storages = $configs['storages'] ?? [];
         $enabledStorages = \array_filter($storages, static fn (array $s): bool => $s['enabled'] ?? true);
 
@@ -74,8 +74,19 @@ final class ChamberOrchestraFileExtension extends ConfigurableExtension
         /** @var string $archivePath */
         $archivePath = $configs['archive_path'] ?? '%kernel.project_dir%/var/archive';
 
+        $activeContentStorages = [];
+        foreach ($enabledStorages as $name => $storage) {
+            if ($storage['allow_active_content'] ?? false) {
+                $activeContentStorages[] = (string) $name;
+            }
+        }
+        if ($enabledStorages[$defaultName]['allow_active_content'] ?? false) {
+            $activeContentStorages[] = 'default';
+        }
+
         $container->getDefinition(Handler::class)
-            ->setArgument('$archivePath', $archivePath);
+            ->setArgument('$archivePath', $archivePath)
+            ->setArgument('$activeContentStorages', \array_values(\array_unique($activeContentStorages)));
 
         if ($container->hasDefinition(FileNormalizer::class)) {
             $container->getDefinition(FileNormalizer::class)

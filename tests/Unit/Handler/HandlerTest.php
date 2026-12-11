@@ -329,4 +329,43 @@ class HandlerTest extends TestCase
         $this->expectException(RuntimeException::class);
         $handler->archive('default', '/missing.txt');
     }
+
+    public function testUploadRejectsActiveContentUnlessTheStorageAllowsIt(): void
+    {
+        $tmpFile = \tempnam(\sys_get_temp_dir(), 'test');
+        \file_put_contents($tmpFile, '<!DOCTYPE html><html><script>alert(1)</script></html>');
+        $file = new UploadedFile($tmpFile, 'page.html', 'text/html', null, true);
+        $entity = new \stdClass();
+
+        $this->metadata->method('getFieldValue')->with($entity, 'file')->willReturn($file);
+        $this->storage->expects(self::never())->method('upload');
+
+        $this->expectException(RuntimeException::class);
+        $this->expectExceptionMessage('active content');
+
+        try {
+            $this->handler->upload($this->metadata, $entity, 'filePath');
+        } finally {
+            @\unlink($tmpFile);
+        }
+    }
+
+    public function testUploadAcceptsActiveContentWhenStorageIsAllowed(): void
+    {
+        $tmpFile = \tempnam(\sys_get_temp_dir(), 'test');
+        \file_put_contents($tmpFile, '<!DOCTYPE html><html></html>');
+        $file = new UploadedFile($tmpFile, 'page.html', 'text/html', null, true);
+        $entity = new \stdClass();
+
+        $resolver = new StorageResolver();
+        $resolver->add('default', $this->storage);
+        $handler = new Handler($resolver, $this->dispatcher, '/tmp/x', ['default']);
+
+        $this->metadata->method('getFieldValue')->with($entity, 'file')->willReturn($file);
+        $this->storage->expects(self::once())->method('upload')->willReturn('/test/page.html');
+
+        $handler->upload($this->metadata, $entity, 'filePath');
+
+        @\unlink($tmpFile);
+    }
 }

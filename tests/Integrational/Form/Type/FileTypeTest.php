@@ -173,6 +173,30 @@ class FileTypeTest extends TypeTestCase
         self::assertNull($view->vars['original_file']);
     }
 
+    public function testFileConstraintIsAlwaysPresentAndCarriesTheSizeAndExtensionPolicy(): void
+    {
+        $form = $this->factory->create(FileType::class, null, ['max_size' => '2M', 'extensions' => ['pdf']]);
+
+        /** @var list<\Symfony\Component\Validator\Constraint> $constraints */
+        $constraints = $form->getConfig()->getOption('constraints');
+        $file = \array_values(\array_filter($constraints, static fn ($c): bool => $c instanceof \Symfony\Component\Validator\Constraints\File))[0] ?? null;
+
+        self::assertInstanceOf(\Symfony\Component\Validator\Constraints\File::class, $file);
+        self::assertSame(2_000_000, $file->maxSize);
+        self::assertSame(['pdf' => null], \array_map(static fn ($v) => null, \array_flip((array) $file->extensions)));
+    }
+
+    public function testActiveContentIsRejectedByDefault(): void
+    {
+        $form = $this->factory->create(FileType::class);
+        $constraints = $form->getConfig()->getOption('constraints');
+        self::assertContainsOnlyInstancesOf(\Symfony\Component\Validator\Constraint::class, $constraints);
+        self::assertNotEmpty(\array_filter($constraints, static fn ($c): bool => $c instanceof \Symfony\Component\Validator\Constraints\Callback));
+
+        $allowed = $this->factory->create(FileType::class, null, ['allow_active_content' => true]);
+        self::assertEmpty(\array_filter($allowed->getConfig()->getOption('constraints'), static fn ($c): bool => $c instanceof \Symfony\Component\Validator\Constraints\Callback));
+    }
+
     public function testBlockPrefix(): void
     {
         $type = new FileType();

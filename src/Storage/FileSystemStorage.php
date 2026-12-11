@@ -43,8 +43,9 @@ readonly class FileSystemStorage implements StorageInterface
 
         // Reserve the name atomically (exclusive create): file_exists() in a naming strategy cannot
         // close the race between two concurrent uploads of the same name.
-        for ($attempt = 0; false === ($reservation = @\fopen($uploadPath.'/'.$name, 'x')); ++$attempt) {
-            if ($attempt >= 5 || !\file_exists($uploadPath.'/'.$name)) {
+        $attempt = 0;
+        while (false === ($reservation = @\fopen($uploadPath.'/'.$name, 'x'))) {
+            if (++$attempt > 5 || !\file_exists($uploadPath.'/'.$name)) {
                 throw new RuntimeException(\sprintf('Cannot reserve the file name "%s" in "%s".', $name, $uploadPath));
             }
             $extension = \pathinfo($name, \PATHINFO_EXTENSION);

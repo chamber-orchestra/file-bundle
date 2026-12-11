@@ -89,6 +89,18 @@ class ChamberOrchestraFileExtensionTest extends TestCase
         self::assertTrue($this->container->hasDefinition(Handler::class));
     }
 
+    public function testActiveContentIsDeniedUnlessAStorageAllowsIt(): void
+    {
+        self::assertSame([], $this->container->getDefinition(Handler::class)->getArgument('$activeContentStorages'));
+
+        $container = self::load(['storages' => [
+            'public' => ['driver' => 'file_system', 'path' => '/p'],
+            'private' => ['driver' => 'file_system', 'path' => '/q', 'allow_active_content' => true],
+        ], 'default_storage' => 'private']);
+
+        self::assertSame(['private', 'default'], $container->getDefinition(Handler::class)->getArgument('$activeContentStorages'));
+    }
+
     public function testS3ClientArgumentsWithoutKeysEqual814(): void
     {
         $client = self::scoresClient(self::load(['storages' => ['scores' => self::SCORES_S3]]));

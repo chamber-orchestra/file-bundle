@@ -11,6 +11,8 @@ declare(strict_types=1);
 
 namespace ChamberOrchestra\FileBundle\Form\Type;
 
+use ChamberOrchestra\FileBundle\Model;
+use ChamberOrchestra\FileBundle\Util\ActiveContent;
 use Symfony\Component\Form\AbstractType;
 use Symfony\Component\Form\CallbackTransformer;
 use Symfony\Component\Form\Extension\Core\Type\CheckboxType;
@@ -23,7 +25,9 @@ use Symfony\Component\HttpFoundation\File\UploadedFile;
 use Symfony\Component\OptionsResolver\Options;
 use Symfony\Component\OptionsResolver\OptionsResolver;
 use Symfony\Component\Validator\Constraints\All;
+use Symfony\Component\Validator\Constraints\Callback;
 use Symfony\Component\Validator\Constraints\NotBlank;
+use Symfony\Component\Validator\Context\ExecutionContextInterface;
 
 class FileType extends AbstractType
 {
@@ -39,6 +43,9 @@ class FileType extends AbstractType
             'required' => false,
             'multiple' => false,
             'mime_types' => [],
+            'max_size' => null,
+            'extensions' => [],
+            'allow_active_content' => false,
             'allow_delete' => true,
             'attr' => static fn (Options $options): array => [
                 'accept' => \implode(',', \array_filter((array) $options['mime_types'], \is_string(...))),
@@ -49,13 +56,26 @@ class FileType extends AbstractType
 
                 $constraints = [];
 
-                if ([] !== $mimeTypes) {
-                    $constraints[] = new \Symfony\Component\Validator\Constraints\File(
-                        mimeTypes: $mimeTypes,
-                    );
+                // Always validated on the server. An empty mime_types means "any type that is not active content".
+                /** @var list<string> $extensions */
+                $extensions = $options['extensions'];
+                /** @var int<1, max>|string|null $maxSize */
+                $maxSize = $options['max_size'];
+                $constraints[] = new \Symfony\Component\Validator\Constraints\File(
+                    maxSize: $maxSize,
+                    mimeTypes: [] !== $mimeTypes ? $mimeTypes : null,
+                    extensions: [] !== $extensions ? $extensions : null,
+                );
+
+                if (!$options['allow_active_content']) {
+                    $constraints[] = new Callback(static function (mixed $value, ExecutionContextInterface $context): void {
+                        if ($value instanceof \Symfony\Component\HttpFoundation\File\File && !$value instanceof Model\File && ActiveContent::isActive($value)) {
+                            $context->addViolation('This file type (HTML, SVG, script) is not allowed.');
+                        }
+                    });
                 }
 
-                if ($options['multiple'] && [] !== $constraints) {
+                if ($options['multiple']) {
                     $constraints = [new All($constraints)];
                 }
 

@@ -21,6 +21,7 @@ use ChamberOrchestra\FileBundle\Model\File;
 use ChamberOrchestra\FileBundle\NamingStrategy\NamingStrategyFactory;
 use ChamberOrchestra\FileBundle\Storage\StorageInterface;
 use ChamberOrchestra\FileBundle\Storage\StorageResolver;
+use ChamberOrchestra\FileBundle\Util\ActiveContent;
 use ChamberOrchestra\MetadataBundle\Mapping\ExtensionMetadataInterface;
 use Symfony\Component\EventDispatcher\EventDispatcherInterface;
 
@@ -30,6 +31,8 @@ class Handler
         private readonly StorageResolver $storageResolver,
         private readonly EventDispatcherInterface $dispatcher,
         private readonly string $archivePath,
+        /** @var list<string> names of the storages that may publish active content (HTML, SVG, scripts) */
+        private readonly array $activeContentStorages = [],
     ) {
     }
 
@@ -86,6 +89,10 @@ class Handler
 
         if (!$file instanceof \Symfony\Component\HttpFoundation\File\File) {
             throw new RuntimeException(\sprintf("The uploaded file is not an instance of '%s'.", \Symfony\Component\HttpFoundation\File\File::class));
+        }
+
+        if (!\in_array($config->getStorage(), $this->activeContentStorages, true) && ActiveContent::isActive($file)) {
+            throw new RuntimeException(\sprintf('Refusing to publish active content ("%s") to the storage "%s"; set allow_active_content: true on this storage to permit it.', $file->getFilename(), $config->getStorage()));
         }
 
         $this->dispatcher->dispatch(new PreUploadEvent($object, $file, $fieldName));
