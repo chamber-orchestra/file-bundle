@@ -332,6 +332,133 @@ class OutboxRecoveryTest extends KernelTestCase
         self::assertCount(150, $this->invalidated);
     }
 
+    /** @return array{string, string, string} ids of the two rows (r0 first in the queue) and the path of the second */
+    private function twoPendingArchiveRows(): array
+    {
+        $e0 = $this->persistWithFile(UploadableArchiveEntity::class, 'zero', 'zero.pdf');
+        $e1 = $this->persistWithFile(UploadableArchiveEntity::class, 'one', 'doc.pdf');
+        $path1 = $e1->getFilePath();
+        $this->storage->failRemove = 2;
+        $this->attach($e0, 'x', 'x.pdf');
+        $this->attach($e1, 'y', 'y.pdf');
+        $this->em->flush();
+        self::assertSame(2, $this->rows());
+        $r0 = (string) $this->conn()->fetchOne('SELECT id FROM chamber_file_outbox WHERE path <> ?', [$path1]);
+        $r1 = (string) $this->conn()->fetchOne('SELECT id FROM chamber_file_outbox WHERE path = ?', [$path1]);
+        $this->conn()->executeStatement('UPDATE chamber_file_outbox SET created_at = 1 WHERE id = ?', [$r0]);
+        $this->conn()->executeStatement('UPDATE chamber_file_outbox SET created_at = 2 WHERE id = ?', [$r1]);
+        $this->conn()->executeStatement('UPDATE chamber_file_outbox SET version = NULL, archived = 0, removed = 0, available_at = 0, locked_until = 0, attempts = 0');
+
+        return [$r0, $r1, $path1];
+    }
+
+    public function testRowProcessedByAnotherProcessorAfterTheSnapshotIsNotClaimedAgainBeforeItsBackoffEnds(): void
+    {
+        [, , $path1] = $this->twoPendingArchiveRows();
+        $now = \time() + 86400;
+        $fired = false;
+        self::getContainer()->get('event_dispatcher')->addListener(FileInvalidationEvent::class, function (FileInvalidationEvent $ev) use (&$fired, $path1, $now): void {
+            if ($fired || $ev->relativePath === $path1) {
+                return;
+            }
+            $fired = true;
+            // another processor works on the second row (its snapshot is already loaded here) and fails: backoff
+            $this->invalidationFailures = 1;
+            $this->outbox()->drain($this->conn(), $now);
+            \file_put_contents($this->uploadPath.$path1, 'BRAND NEW OBJECT');
+        }, 100);
+
+        $this->outbox()->drain($this->conn(), $now);
+
+        self::assertSame('BRAND NEW OBJECT', \file_get_contents($this->uploadPath.$path1));
+    }
+
+    public function testRowIsProcessedFromItsFreshStateAfterTheClaim(): void
+    {
+        [, $r1, $path1] = $this->twoPendingArchiveRows();
+        $now = \time() + 86400;
+        $fired = false;
+        self::getContainer()->get('event_dispatcher')->addListener(FileInvalidationEvent::class, function (FileInvalidationEvent $ev) use (&$fired, $r1, $path1): void {
+            if ($fired || $ev->relativePath === $path1) {
+                return;
+            }
+            $fired = true;
+            // the second row was finished (removed) by a processor whose lease expired; a new object took the name
+            $this->conn()->executeStatement("UPDATE chamber_file_outbox SET version = '', removed = 1, archived = 1 WHERE id = ?", [$r1]);
+            \file_put_contents($this->uploadPath.$path1, 'BRAND NEW OBJECT');
+        }, 100);
+
+        $this->outbox()->drain($this->conn(), $now);
+
+        self::assertSame('BRAND NEW OBJECT', \file_get_contents($this->uploadPath.$path1));
+        self::assertSame(0, $this->rows());
+    }
+
+    public function testVersionIsRecordedAtEnqueueSoAnObjectThatTookTheNameBeforeTheFirstAttemptIsKept(): void
+    {
+        \file_put_contents($this->uploadPath.'/f1', 'old');
+        $this->conn()->beginTransaction();
+        $this->outbox()->enqueue($this->conn(), Outbox::ARCHIVE, 'default', new \stdClass(), \stdClass::class, '/f1');
+        $this->conn()->commit();
+        self::assertNotNull($this->conn()->fetchOne('SELECT version FROM chamber_file_outbox'));
+
+        // the process died before the first attempt; the old file is replaced outside the outbox
+        \unlink($this->uploadPath.'/f1');
+        \file_put_contents($this->uploadPath.'/f1', 'a different and longer object');
+
+        self::assertSame(1, $this->outbox()->drain($this->conn(), \time() + 86400));
+
+        self::assertSame('a different and longer object', \file_get_contents($this->uploadPath.'/f1'));
+        self::assertSame([], $this->archived(), 'the newer object is not archived either');
+        self::assertSame(0, $this->rows());
+        self::assertCount(1, $this->invalidated);
+    }
+
+    public function testArchiveRowWhoseSourceIsMissingCompletesInsteadOfRetryingForever(): void
+    {
+        $e = $this->persistWithFile(UploadableArchiveEntity::class, 'one', 'doc.pdf');
+        $path = $e->getFilePath();
+        $this->storage->failRemove = 1;
+        \unlink($this->uploadPath.$path);
+        $this->attach($e, 'y', 'y.pdf');
+        $this->em->flush();
+        $this->outbox()->drainAll($this->conn(), \time() + 86400);
+
+        self::assertSame(0, $this->rows());
+        self::assertSame([], $this->archived());
+        self::assertCount(1, $this->invalidated);
+    }
+
+    public function testRequestPathDrainHandlesMoreThanOneBatch(): void
+    {
+        $outbox = $this->outbox();
+        $this->conn()->beginTransaction();
+        for ($i = 0; $i < 130; ++$i) {
+            \file_put_contents($this->uploadPath.'/f'.$i, 'x');
+            $outbox->enqueue($this->conn(), Outbox::REMOVE, 'default', new \stdClass(), \stdClass::class, '/f'.$i);
+        }
+        $this->conn()->commit();
+        $outbox->drainWritten();
+
+        self::assertSame(0, $this->rows());
+        self::assertCount(130, $this->invalidated);
+    }
+
+    public function testDrainAllStopsAtItsRowBudget(): void
+    {
+        $outbox = $this->outbox();
+        $this->conn()->beginTransaction();
+        for ($i = 0; $i < 150; ++$i) {
+            \file_put_contents($this->uploadPath.'/f'.$i, 'x');
+            $outbox->enqueue($this->conn(), Outbox::REMOVE, 'default', new \stdClass(), \stdClass::class, '/f'.$i);
+        }
+        $this->conn()->commit();
+
+        self::assertSame(120, $outbox->drainAll($this->conn(), null, 120));
+        self::assertSame(30, $this->rows());
+        self::assertSame(30, $outbox->drainAll($this->conn()));
+    }
+
     private function removeDirectory(string $dir): void
     {
         if (!\is_dir($dir)) {

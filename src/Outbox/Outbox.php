@@ -35,6 +35,8 @@ final class Outbox implements ResetInterface
 
     private const int LEASE_SECONDS = 300;
     private const int MAX_BACKOFF_SECONDS = 3600;
+    private const int REQUEST_MAX_ROWS = 1000;
+    private const float REQUEST_MAX_SECONDS = 5.0;
 
     /** @var array<string, object> */
     private array $entities = [];
@@ -96,6 +98,14 @@ final class Outbox implements ResetInterface
             $uri = null; // resolved again when the row is processed; a failure then is retried
         }
 
+        try {
+            // identity of the object the flush replaces/removes, taken inside the transaction: an object that takes
+            // the name before the first attempt is not ours to touch
+            $version = $this->handler->version($storage, $path);
+        } catch (\Throwable) {
+            $version = null; // recorded when the row is first processed
+        }
+
         $connection->insert(self::TABLE, [
             'id' => $id,
             'operation' => $operation,
@@ -103,6 +113,7 @@ final class Outbox implements ResetInterface
             'entity_class' => $entityClass,
             'path' => $path,
             'uri' => $uri,
+            'version' => $version,
             'archived' => 0,
             'removed' => 0,
             'invalidated' => 0,
@@ -118,7 +129,8 @@ final class Outbox implements ResetInterface
     }
 
     /**
-     * Processes the rows written by this process once their connection is outside a transaction.
+     * Processes the rows written by this process once their connection is outside a transaction: batch after batch
+     * within a budget (so a request is never held for long); what is left is done by the next drain or the command.
      */
     public function drainWritten(): void
     {
@@ -130,7 +142,7 @@ final class Outbox implements ResetInterface
             unset($this->written[$key]);
 
             try {
-                $this->drain($connection);
+                $this->drainAll($connection, null, self::REQUEST_MAX_ROWS, self::REQUEST_MAX_SECONDS);
             } catch (\Throwable $e) {
                 // the transaction has committed: the rows stay for the next drain or the command
                 $this->logger?->error('File outbox could not be processed.', ['exception' => $e]);
@@ -155,15 +167,19 @@ final class Outbox implements ResetInterface
 
     /**
      * Processes batch after batch until no due row is left (rows that failed are not due until their backoff
-     * ends) and returns the number of operations completed.
+     * ends) and returns the number of operations completed. Optionally stops after $maxRows attempted rows or
+     * $maxSeconds (checked between batches).
      */
-    public function drainAll(Connection $connection, ?int $now = null): int
+    public function drainAll(Connection $connection, ?int $now = null, ?int $maxRows = null, ?float $maxSeconds = null): int
     {
+        $started = \microtime(true);
+        $left = $maxRows ?? \PHP_INT_MAX;
         $total = 0;
         do {
-            [$attempted, $done] = $this->batch($connection, $now, 100);
+            [$attempted, $done] = $this->batch($connection, $now, \min(100, $left));
             $total += $done;
-        } while ($attempted > 0);
+            $left -= $attempted;
+        } while ($attempted > 0 && $left > 0 && (null === $maxSeconds || \microtime(true) - $started < $maxSeconds));
 
         return $total;
     }
@@ -178,20 +194,30 @@ final class Outbox implements ResetInterface
         }
 
         $now ??= \time();
-        /** @var list<array{id: string, operation: string, storage: string, path: string, uri: string|null, version: string|null, archived: int|string, removed: int|string, invalidated: int|string, attempts: int|string}> $rows */
-        $rows = $connection->fetchAllAssociative(
-            'SELECT id, operation, storage, path, uri, version, archived, removed, invalidated, attempts FROM '.self::TABLE.' WHERE available_at <= ? AND locked_until <= ? ORDER BY created_at, id LIMIT '.$limit,
+        $rows = $connection->fetchFirstColumn(
+            'SELECT id FROM '.self::TABLE.' WHERE available_at <= ? AND locked_until <= ? ORDER BY created_at, id LIMIT '.$limit,
             [$now, $now],
         );
 
         $attempted = $done = 0;
-        foreach ($rows as $row) {
-            // atomic claim: a concurrent drainer gets 0 affected rows and skips the row
+        foreach ($rows as $id) {
+            // atomic claim: a concurrent drainer gets 0 affected rows and skips the row; the row may have changed
+            // (processed, failed into backoff) since the id was selected, hence the same conditions again
             $claimed = $connection->executeStatement(
-                'UPDATE '.self::TABLE.' SET locked_until = ? WHERE id = ? AND locked_until <= ?',
-                [$now + self::LEASE_SECONDS, $row['id'], $now],
+                'UPDATE '.self::TABLE.' SET locked_until = ? WHERE id = ? AND locked_until <= ? AND available_at <= ?',
+                [$now + self::LEASE_SECONDS, $id, $now, $now],
             );
             if (1 !== $claimed) {
+                continue;
+            }
+
+            // only the state read after the claim is current: nobody else works on the row now
+            /** @var array{id: string, operation: string, storage: string, path: string, uri: string|null, version: string|null, archived: int|string, removed: int|string, invalidated: int|string, attempts: int|string}|false $row */
+            $row = $connection->fetchAssociative(
+                'SELECT id, operation, storage, path, uri, version, archived, removed, invalidated, attempts FROM '.self::TABLE.' WHERE id = ?',
+                [$id],
+            );
+            if (false === $row) {
                 continue;
             }
 
@@ -247,15 +273,17 @@ final class Outbox implements ResetInterface
             $mark('version', $version);
         }
 
+        // a different object under the same name (version changed, or the file was absent) is not ours to touch
+        $owned = fn (): bool => null === $version || ('' !== $version && $this->handler->version($row['storage'], $row['path']) === $version);
+
         if (1 !== (int) $row['removed']) {
-            if (self::ARCHIVE === $row['operation'] && 1 !== (int) $row['archived']) {
+            if (self::ARCHIVE === $row['operation'] && 1 !== (int) $row['archived'] && $owned()) {
                 // throws (the source stays, the row is retried) when the copy fails
                 $this->handler->copyToArchive($row['storage'], $row['path'], $id);
                 $mark('archived');
             }
 
-            // a different object under the same name (version changed, or the file was absent) is not ours to remove
-            if (null === $version || ('' !== $version && $this->handler->version($row['storage'], $row['path']) === $version)) {
+            if ($owned()) {
                 // pre/post remove events are dispatched only while the originating entity is still in memory
                 if (self::REMOVE === $row['operation'] && null !== ($entity = $this->entities[$id] ?? null)) {
                     $this->handler->remove($entity, $row['storage'], $row['path'], static function () use ($mark): void {

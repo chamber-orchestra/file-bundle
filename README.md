@@ -396,7 +396,9 @@ written to the `chamber_file_outbox` table inside the flush transaction, so a ro
 `$em->beginTransaction()` included) leaves no row and the file stays untouched. Rows are processed only outside a
 transaction, idempotently:
 
-- right after a flush that committed (no outer transaction);
+- right after a flush that committed (no outer transaction): batch after batch (100 rows each) within a budget of
+  1000 rows or 5 seconds, so a request is never held for long; the rest of a larger backlog is left to the next
+  flush/terminate drain or the command;
 - at `kernel.terminate` / `console.terminate` for rows written inside an outer transaction that was committed later
   (best effort, free when nothing was written);
 - by `bin/console chamber:file:outbox:process [--connection=name]` — run it from cron/supervisor as the guaranteed
@@ -413,8 +415,11 @@ whichever process (flush, terminate, the command) continues the row:
    operation, so an archive of an older file with the same name is never taken for the copy; a failed copy leaves the
    source and no partial file and the row is retried.
 2. `removed`: the file leaves the storage. The identity of the stored object (`VersionAwareStorageInterface`,
-   implemented by the file system and S3 storages) is recorded before the first copy/removal and the removal is
-   skipped when another object has taken over the name since. A storage without it keeps only the `removed` flag.
+   implemented by the file system and S3 storages) is recorded when the row is written, inside the flush
+   transaction, and the copy and the removal are skipped when another object (or none: the source is already gone)
+   holds the name at the time of the attempt; the row then goes straight to stage 3. A storage without it keeps
+   only the `removed` flag. A row is processed from its state read after it was claimed (`available_at` and the
+   lease are checked by the claim), never from an earlier snapshot.
 3. `invalidated`: `FileInvalidationEvent` (operation id, storage, relative path, resolved path and URI, version) is
    dispatched; the image-bundle purges its variants from it. It needs no ORM entity, so it is delivered after a
    retry, from the command or another process as well. The row is deleted only after every listener returned; a
@@ -791,3 +796,14 @@ MIT License. See [LICENSE](LICENSE) for details.
 - New `FileInvalidationEvent`; listeners that purge derived data should move from `PostRemoveEvent` to it
   (image-bundle does). New optional `VersionAwareStorageInterface`; custom storages may implement it.
   `Outbox::drainAll()` is used by the command.
+
+## Upgrade notes (8.2.1)
+
+- No schema change. The `version` column (see "outbox stages") is now filled when the row is written (inside the flush
+  transaction) instead of at the first attempt; rows written before the upgrade keep the old behaviour.
+- `Outbox::drainAll()` takes optional `$maxRows` and `$maxSeconds` budgets; the post-flush/terminate drain uses it
+  (1000 rows / 5 s) instead of a single batch of 100.
+- An archive row whose source is already missing, or was replaced by another object, no longer retries forever: the
+  copy and removal are skipped and the row completes with the invalidation.
+- Concurrent processors: the claim also requires `available_at <= now` and the claimed row is re-read, so a row that
+  another processor handled meanwhile is not repeated from a stale snapshot.
