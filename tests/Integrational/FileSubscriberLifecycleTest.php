@@ -292,6 +292,36 @@ class FileSubscriberLifecycleTest extends KernelTestCase
         self::assertFileExists($oldFullPath);
     }
 
+    public function testConcurrentDrainersClaimARowOnce(): void
+    {
+        $entity = $this->persistWithFile('original');
+        $oldFullPath = $this->uploadPath.$entity->getFilePath();
+
+        $this->em->beginTransaction();
+        $this->replaceFile($entity, 'new');
+        $this->em->flush();
+        $this->em->commit();
+        self::assertSame(1, $this->outboxRows());
+
+        // a second, independent connection (as another worker process) that has claimed the row
+        $params = $this->em->getConnection()->getParams();
+        if ('pdo_sqlite' === ($params['driver'] ?? null)) {
+            self::markTestSkipped('needs a shared database (set FILE_TEST_DB_URL to PostgreSQL)');
+        }
+        $other = \Doctrine\DBAL\DriverManager::getConnection($params);
+        $other->executeStatement('UPDATE chamber_file_outbox SET locked_until = ?', [\time() + 300]);
+
+        $outbox = self::getContainer()->get(Outbox::class);
+        self::assertSame(0, $outbox->drain($this->em->getConnection()), 'a claimed row is not processed twice');
+        self::assertFileExists($oldFullPath);
+
+        // lease expired (worker crashed): the row is picked up again
+        $other->executeStatement('UPDATE chamber_file_outbox SET locked_until = 0');
+        self::assertSame(1, $outbox->drain($this->em->getConnection()));
+        self::assertFileDoesNotExist($oldFullPath);
+        $other->close();
+    }
+
     public function testStorageFailureIsRetried(): void
     {
         $entity = $this->persistWithFile('original');

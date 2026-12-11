@@ -214,8 +214,9 @@ chamber_orchestra_file:
   returns `false` only for `NoSuchKey`, so a 3xx never reads as a missing object. An endpoint that redirects (for
   example a `307` to another host) therefore fails every operation of a storage with `http`: check that the endpoint
   answers without redirects before you set `http`. A storage without `http` follows redirects as in 8.1.4.
-- With `http` set, the client never reuses a connection (`curl: [CURLOPT_FORBID_REUSE => true]` in the client's
-  `http` argument): every request opens a new TCP (and TLS) connection. Guzzle therefore never re-sends a request on
+- With `http` set, the client never reuses a connection by default (`curl: [CURLOPT_FORBID_REUSE => true]` in the
+  client's `http` argument; set `http.forbid_reuse: false` to keep connections alive, which also drops the
+  `ext-curl` requirement of this item): every request opens a new TCP (and TLS) connection. Guzzle therefore never re-sends a request on
   a dead reused connection, and one SDK attempt is one HTTP request. A storage without `http` reuses connections as
   in 8.1.4.
   - A storage with `http` requires `ext-curl`: without it, compiling the container fails with the `Error`
@@ -312,6 +313,8 @@ chamber_orchestra_file:
 | `storages.*.credentials.secret` | `string` | — | S3 secret key; required when `credentials` is set |
 | `storages.*.http.connect_timeout` | `float` | — | Connection phase timeout, seconds, finite, >= 0.001; required when `http` is set (s3 driver only) |
 | `storages.*.http.timeout` | `float` | — | Whole transfer timeout including the connection, seconds, finite, >= 0.001; required when `http` is set (s3 driver only) |
+| `storages.*.http.forbid_reuse` | `bool` | `true` | Never reuse a connection (`CURLOPT_FORBID_REUSE`, needs `ext-curl`); independent of the timeouts; `false` keeps connections alive (s3 driver only) |
+| `storages.*.allow_active_content` | `bool` | `false` | Permit uploads of HTML, SVG, JS and server scripts into this storage. Enable only for storages not served from the site origin |
 | `storages.*.retries.mode` | `string` | — | SDK retry mode: `legacy`, `standard` or `adaptive`; required when `retries` is set (s3 driver only) |
 | `storages.*.retries.max_attempts` | `int` | — | Total attempts, the first one included, >= 1; required when `retries` is set (s3 driver only) |
 | `archive_path` | `string` | `%kernel.project_dir%/var/archive` | Local directory for archived files (`Behaviour::Archive`) |
@@ -360,7 +363,7 @@ The `mappedBy` property must exist on the same class and be a Doctrine-mapped co
 
 The `Behaviour` enum controls what happens to files when an entity is updated or deleted:
 
-- `Behaviour::Remove` (default) — old files are deleted from storage after a successful flush
+- `Behaviour::Remove` (default) — old files are deleted from storage after the transaction that replaced or deleted them has committed (see "Deferred cleanup")
 - `Behaviour::Keep` — old files remain in storage (useful for audit trails or versioning)
 - `Behaviour::Archive` — old files are moved to a local archive directory before being removed from storage
 
@@ -385,6 +388,26 @@ class Contract
     // Files are archived to var/archive/contracts/ before removal
 }
 ```
+
+### Deferred cleanup (transactional outbox)
+
+Removal and archiving never run before the database transaction is committed. During a flush the old paths are
+written to the `chamber_file_outbox` table inside the flush transaction, so a rolled-back transaction (an outer
+`$em->beginTransaction()` included) leaves no row and the file stays untouched. Rows are processed only outside a
+transaction, idempotently:
+
+- right after a flush that committed (no outer transaction);
+- at `kernel.terminate` / `console.terminate` for rows written inside an outer transaction that was committed later
+  (best effort, free when nothing was written);
+- by `bin/console chamber:file:outbox:process [--connection=name]` — run it from cron/supervisor as the guaranteed
+  path and for retries.
+
+A storage failure is logged (`LoggerInterface`) and retried with exponential backoff (30 s doubling up to 1 h);
+`attempts` and `last_error` are kept in the row. `PreRemoveEvent`/`PostRemoveEvent` are dispatched only while the
+originating entity is still in memory (the process that flushed it); a retry from the command removes the file
+without events.
+
+Not covered: a file uploaded for a transaction that is later rolled back stays in the storage as an orphan.
 
 ## Naming Strategies
 
@@ -600,7 +623,10 @@ $builder->add('score', FileType::class);
 | Option | Type | Default | Description |
 |---|---|---|---|
 | `multiple` | `bool` | `false` | Allow multiple file uploads |
-| `mime_types` | `array` | `[]` | Allowed MIME types (sets `accept` attribute and validation) |
+| `mime_types` | `array` | `[]` | Allowed MIME types (sets `accept` attribute and validation); empty means any type except active content |
+| `max_size` | `int\|string\|null` | `null` | Maximum size (`File` constraint, e.g. `2M`) |
+| `extensions` | `array` | `[]` | Allowed extensions (`File` constraint) |
+| `allow_active_content` | `bool` | `false` | Allow HTML/SVG/JS/script uploads (the storage must allow them too) |
 | `required` | `bool` | `false` | Whether a file is required |
 | `allow_delete` | `bool` | `true` | Show a delete checkbox (only when `required` is `false`) |
 | `entry_options` | `array` | `[]` | Options passed to the inner Symfony `FileType` |
@@ -690,3 +716,32 @@ Alternatively, store files **outside the web root** by using a storage path like
 ## License
 
 MIT License. See [LICENSE](LICENSE) for details.
+
+## Upgrade notes (8.2)
+
+- **Database: new table `chamber_file_outbox` (required, breaking).** Flushes that replace or delete a file of an
+  `#[Uploadable]` entity (`Behaviour::Remove`/`Archive`) fail until the table exists. The table is part of the
+  Doctrine schema (`postGenerateSchema`): run `bin/console doctrine:migrations:diff` and apply the generated migration
+  as usual, or create it manually (PostgreSQL):
+
+  ```sql
+  CREATE TABLE chamber_file_outbox (
+      id VARCHAR(32) NOT NULL, operation VARCHAR(16) NOT NULL, storage VARCHAR(255) NOT NULL,
+      entity_class VARCHAR(255) NOT NULL, path TEXT NOT NULL, attempts INT DEFAULT 0 NOT NULL,
+      available_at BIGINT DEFAULT 0 NOT NULL, locked_until BIGINT DEFAULT 0 NOT NULL,
+      created_at BIGINT NOT NULL, last_error TEXT DEFAULT NULL, PRIMARY KEY(id));
+  CREATE INDEX idx_chamber_file_outbox_available ON chamber_file_outbox (available_at);
+  ```
+
+  With several entity managers the table is added to every managed schema; use the connection that owns the
+  uploadable entities for the command (`--connection`).
+- **Uploads of active content are refused** (HTML, SVG, JS, PHP and other server scripts, judged by every file-name
+  part, the sniffed type and extension) by `FileType` and by the `Handler`. Opt in per storage with
+  `allow_active_content: true` (and for a form with `'allow_active_content' => true`). `FileType` also gained
+  `max_size` and `extensions` options; its `File` constraint is now always present.
+- **No overwrite**: S3 uploads send `If-None-Match: *`; on a taken key (HTTP 412/409) the name gets a random
+  `_xxxxxxxx` suffix. The S3 service must support conditional writes (AWS S3 and recent MinIO do); a service that
+  ignores the header cannot be protected. The file system storage reserves the name atomically.
+- `http.forbid_reuse` (default `true`, the previous behaviour) separates connection reuse from the timeouts.
+- `FileSubscriber` takes the `Outbox` as its second constructor argument and `Handler` an optional list of storages
+  allowed to publish active content as its fourth.
