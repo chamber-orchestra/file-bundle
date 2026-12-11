@@ -17,7 +17,7 @@ use ChamberOrchestra\FileBundle\Exception\RuntimeException;
 use ChamberOrchestra\FileBundle\NamingStrategy\NamingStrategyInterface;
 use Symfony\Component\HttpFoundation\File\File;
 
-readonly class S3Storage implements StorageInterface
+readonly class S3Storage implements StorageInterface, VersionAwareStorageInterface
 {
     private const int MAX_NAME_COLLISIONS = 5;
 
@@ -104,6 +104,24 @@ readonly class S3Storage implements StorageInterface
         }
 
         return true;
+    }
+
+    public function version(string $resolvedPath): string
+    {
+        try {
+            $head = $this->client->headObject(['Bucket' => $this->bucket, 'Key' => $resolvedPath]);
+        } catch (S3Exception $e) {
+            if (404 === $e->getStatusCode() || \in_array($e->getAwsErrorCode(), ['NoSuchKey', 'NotFound'], true)) {
+                return '';
+            }
+
+            throw $e;
+        }
+
+        /** @var array{ETag?: string, VersionId?: string, LastModified?: \DateTimeInterface} $data */
+        $data = $head->toArray();
+
+        return \sprintf('%s|%s|%s', \trim($data['ETag'] ?? '', '"'), $data['VersionId'] ?? '', isset($data['LastModified']) ? $data['LastModified']->format('U') : '');
     }
 
     public function resolvePath(string $path): string

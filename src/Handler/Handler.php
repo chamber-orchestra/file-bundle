@@ -11,6 +11,7 @@ declare(strict_types=1);
 
 namespace ChamberOrchestra\FileBundle\Handler;
 
+use ChamberOrchestra\FileBundle\Events\FileInvalidationEvent;
 use ChamberOrchestra\FileBundle\Events\PostRemoveEvent;
 use ChamberOrchestra\FileBundle\Events\PostUploadEvent;
 use ChamberOrchestra\FileBundle\Events\PreRemoveEvent;
@@ -21,6 +22,7 @@ use ChamberOrchestra\FileBundle\Model\File;
 use ChamberOrchestra\FileBundle\NamingStrategy\NamingStrategyFactory;
 use ChamberOrchestra\FileBundle\Storage\StorageInterface;
 use ChamberOrchestra\FileBundle\Storage\StorageResolver;
+use ChamberOrchestra\FileBundle\Storage\VersionAwareStorageInterface;
 use ChamberOrchestra\FileBundle\Util\ActiveContent;
 use ChamberOrchestra\MetadataBundle\Mapping\ExtensionMetadataInterface;
 use Symfony\Component\EventDispatcher\EventDispatcherInterface;
@@ -131,47 +133,95 @@ class Handler
         $this->dispatcher->dispatch(new PostRemoveEvent($entity, $relativePath, $resolvedPath, $resolvedUri));
     }
 
-    public function archive(string $storageName, ?string $relativePath): void
+    /**
+     * Copies the file to the archive and removes it from the storage. A convenience for callers outside the
+     * outbox; the outbox runs the stages separately (copyToArchive, then a guarded removal) and keeps their state.
+     */
+    public function archive(string $storageName, ?string $relativePath, ?string $operationId = null): void
     {
         if (null === $relativePath) {
             return;
         }
 
+        $this->copyToArchive($storageName, $relativePath, $operationId ?? \bin2hex(\random_bytes(16)));
+        $this->discard($storageName, $relativePath);
+    }
+
+    /**
+     * Copies the file to the archive directory of one outbox operation (`<archive_path>/<operation id>/<path>`) and
+     * returns the target. The target belongs to the operation alone: another file or an older archive under the
+     * same name is never mistaken for this copy, and repeating the call overwrites only its own earlier result.
+     * A failure always throws (the source stays) and leaves no partial file.
+     */
+    public function copyToArchive(string $storageName, string $relativePath, string $operationId): string
+    {
         if (\str_contains($relativePath, '..')) {
             throw new RuntimeException(\sprintf('Path traversal detected: "%s" contains "..".', $relativePath));
         }
 
+        if (1 !== \preg_match('/^[0-9a-f]{16,64}$/', $operationId)) {
+            throw new RuntimeException('The archive operation id must be a hexadecimal string.');
+        }
+
         $storage = $this->storageResolver->get($storageName);
 
-        $archiveTarget = \rtrim($this->archivePath, '/').'/'.\ltrim($relativePath, '/');
+        $archiveTarget = \rtrim($this->archivePath, '/').'/'.$operationId.'/'.\ltrim($relativePath, '/');
         $archiveDir = \dirname($archiveTarget);
 
-        if (!\is_dir($archiveDir)) {
-            \mkdir($archiveDir, 0755, true);
+        if (!\is_dir($archiveDir) && !@\mkdir($archiveDir, 0755, true) && !\is_dir($archiveDir)) {
+            throw new RuntimeException(\sprintf('Cannot create the archive directory "%s".', $archiveDir));
         }
 
         $partial = $archiveTarget.'.'.\bin2hex(\random_bytes(4)).'.part';
 
         try {
             $storage->download($relativePath, $partial);
+
+            if (!\is_file($partial) || !\rename($partial, $archiveTarget)) {
+                throw new RuntimeException(\sprintf('Failed to move the archived file to "%s".', $archiveTarget));
+            }
         } catch (\Throwable $e) {
             // the SDK may leave a partial body or an error answer behind
             @\unlink($partial);
 
-            // A previous run may have archived the file and removed the source before failing/crashing;
-            // the archive then exists and removing the (possibly missing) source completes the retry.
-            if (!\is_file($archiveTarget)) {
-                throw $e;
-            }
+            throw $e;
         }
 
-        if (\is_file($partial) && !\rename($partial, $archiveTarget)) {
-            @\unlink($partial);
+        return $archiveTarget;
+    }
 
-            throw new RuntimeException(\sprintf('Failed to move the archived file to "%s".', $archiveTarget));
-        }
+    /**
+     * The identity of the stored object (see VersionAwareStorageInterface): null when the storage reports none,
+     * '' when nothing is stored under the path.
+     */
+    public function version(string $storageName, string $relativePath): ?string
+    {
+        $storage = $this->storageResolver->get($storageName);
 
-        $storage->remove($storage->resolvePath($relativePath));
+        return $storage instanceof VersionAwareStorageInterface ? $storage->version($storage->resolvePath($relativePath)) : null;
+    }
+
+    public function resolveUri(string $storageName, string $relativePath): ?string
+    {
+        return $this->storageResolver->get($storageName)->resolveUri($relativePath);
+    }
+
+    /**
+     * Announces that the file left its storage, so derived data (image variants, caches) gets dropped. Needs no
+     * entity: it is driven by the outbox row and may be repeated.
+     */
+    public function invalidate(string $operationId, string $storageName, string $relativePath, ?string $uri, ?string $version): void
+    {
+        $storage = $this->storageResolver->get($storageName);
+
+        $this->dispatcher->dispatch(new FileInvalidationEvent(
+            $operationId,
+            $storageName,
+            $relativePath,
+            $storage->resolvePath($relativePath),
+            $uri ?? $storage->resolveUri($relativePath),
+            $version,
+        ));
     }
 
     /**

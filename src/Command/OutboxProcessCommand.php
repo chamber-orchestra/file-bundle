@@ -38,10 +38,7 @@ final class OutboxProcessCommand extends Command
         /** @var \Doctrine\DBAL\Connection $connection */
         $connection = $this->registry->getConnection(\is_string($name) ? $name : null);
 
-        $total = 0;
-        while (0 < ($done = $this->outbox->drain($connection))) {
-            $total += $done;
-        }
+        $total = $this->outbox->drainAll($connection);
 
         $output->writeln(\sprintf('Processed %d file operation(s).', $total));
 

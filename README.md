@@ -403,9 +403,28 @@ transaction, idempotently:
   path and for retries.
 
 A storage failure is logged (`LoggerInterface`) and retried with exponential backoff (30 s doubling up to 1 h);
-`attempts` and `last_error` are kept in the row. `PreRemoveEvent`/`PostRemoveEvent` are dispatched only while the
-originating entity is still in memory (the process that flushed it); a retry from the command removes the file
-without events.
+`attempts` and `last_error` are kept in the row.
+
+A row is a durable, idempotent operation (the row `id` is its identity; `storage`, `path`, `uri` and the recorded
+object `version` are its payload) that runs in recorded stages, each stage set once and never repeated by a retry,
+whichever process (flush, terminate, the command) continues the row:
+
+1. `archived` (archive rows): the file is copied to `<archive_path>/<operation id>/<path>`. The target belongs to the
+   operation, so an archive of an older file with the same name is never taken for the copy; a failed copy leaves the
+   source and no partial file and the row is retried.
+2. `removed`: the file leaves the storage. The identity of the stored object (`VersionAwareStorageInterface`,
+   implemented by the file system and S3 storages) is recorded before the first copy/removal and the removal is
+   skipped when another object has taken over the name since. A storage without it keeps only the `removed` flag.
+3. `invalidated`: `FileInvalidationEvent` (operation id, storage, relative path, resolved path and URI, version) is
+   dispatched; the image-bundle purges its variants from it. It needs no ORM entity, so it is delivered after a
+   retry, from the command or another process as well. The row is deleted only after every listener returned; a
+   failing listener leaves the row (with `removed = 1`) and the next attempt repeats just this stage, so listeners
+   must be idempotent. Delivery is at-least-once, never promised exactly-once between the database and the storage.
+
+`PreRemoveEvent`/`PostRemoveEvent` carry the entity and are therefore dispatched only while the originating entity is
+still in memory (the process that flushed it); use `FileInvalidationEvent` for anything that must happen on every
+removal. `bin/console chamber:file:outbox:process` drains batch after batch until no row is due (not only the first
+100).
 
 Not covered: a file uploaded for a transaction that is later rolled back stays in the storage as an orphan.
 
@@ -556,7 +575,8 @@ All events carry `$entity` — the entity object that triggered the event. This 
 | `PreUploadEvent` | Before a file is uploaded to storage |
 | `PostUploadEvent` | After a file is uploaded to storage |
 | `PreRemoveEvent` | Before a file is deleted from storage |
-| `PostRemoveEvent` | After a file is deleted from storage |
+| `PostRemoveEvent` | After a file is deleted from storage (only with the live entity) |
+| `FileInvalidationEvent` | A file left the storage (removed or archived); durable, entity-free, may repeat |
 
 ### Upload Events
 
@@ -749,3 +769,25 @@ MIT License. See [LICENSE](LICENSE) for details.
 - `http.forbid_reuse` (default `true`, the previous behaviour) separates connection reuse from the timeouts.
 - `FileSubscriber` takes the `Outbox` as its second constructor argument and `Handler` an optional list of storages
   allowed to publish active content as its fourth.
+
+## Upgrade notes (outbox stages)
+
+- **Database: new columns of `chamber_file_outbox` (required).** The outbox reads and writes `uri`, `version`,
+  `archived` and `invalidated`; flushes and `chamber:file:outbox:process` fail until they exist. Generate the
+  migration with `bin/console doctrine:migrations:diff` or run (PostgreSQL), nothing is applied by the bundle:
+
+  ```sql
+  ALTER TABLE chamber_file_outbox ADD uri TEXT DEFAULT NULL;
+  ALTER TABLE chamber_file_outbox ADD version VARCHAR(255) DEFAULT NULL;
+  ALTER TABLE chamber_file_outbox ADD archived INT DEFAULT 0 NOT NULL;
+  ALTER TABLE chamber_file_outbox ADD invalidated INT DEFAULT 0 NOT NULL;
+  ```
+
+  Rows written by 8.2.0 get `invalidated = 0`: their derived data is invalidated once when they are processed (also
+  those with `removed = 1` whose listener had failed).
+- **Archive layout changed**: files are archived to `<archive_path>/<operation id>/<relative path>` instead of
+  `<archive_path>/<relative path>`; existing archives are not moved. `Handler::archive()` keeps its name and
+  gained an optional operation id; `Handler::copyToArchive()` is the copy stage.
+- New `FileInvalidationEvent`; listeners that purge derived data should move from `PostRemoveEvent` to it
+  (image-bundle does). New optional `VersionAwareStorageInterface`; custom storages may implement it.
+  `Outbox::drainAll()` is used by the command.

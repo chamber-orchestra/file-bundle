@@ -61,6 +61,7 @@ class TestKernel extends Kernel
 
             $storagePath = \realpath(\sys_get_temp_dir()).'/file_bundle_test';
             $container->loadFromExtension('chamber_orchestra_file', [
+                'archive_path' => \realpath(\sys_get_temp_dir()).'/file_bundle_test_archive',
                 'storages' => [
                     'default' => [
                         'driver' => 'file_system',

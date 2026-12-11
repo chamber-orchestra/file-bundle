@@ -15,7 +15,7 @@ use ChamberOrchestra\FileBundle\Exception\RuntimeException;
 use ChamberOrchestra\FileBundle\NamingStrategy\NamingStrategyInterface;
 use Symfony\Component\HttpFoundation\File\File;
 
-readonly class FileSystemStorage implements StorageInterface
+readonly class FileSystemStorage implements StorageInterface, VersionAwareStorageInterface
 {
     private string $uploadPath;
     private ?string $uriPrefix;
@@ -77,6 +77,15 @@ readonly class FileSystemStorage implements StorageInterface
         }
 
         return true;
+    }
+
+    public function version(string $resolvedPath): string
+    {
+        \clearstatcache(true, $resolvedPath);
+        // shortcut: inode+size+mtime(second), a new file with all three equal is not told apart; upgrade to a content hash if that matters
+        $stat = @\lstat($resolvedPath);
+
+        return false === $stat ? '' : \sprintf('%d-%d-%d', $stat['ino'], $stat['size'], $stat['mtime']);
     }
 
     public function resolvePath(string $path): string

@@ -61,9 +61,19 @@ final class Outbox implements ResetInterface
         $table->addColumn('storage', Types::STRING, ['length' => 255]);
         $table->addColumn('entity_class', Types::STRING, ['length' => 255]);
         $table->addColumn('path', Types::TEXT);
-        // 1 once the file left the storage: a retry (e.g. after a failing PostRemove listener) must not
-        // remove the path again, it may belong to a newer file by now
+        // resolved URI at enqueue time: the invalidation of derived data needs no entity and no live configuration
+        $table->addColumn('uri', Types::TEXT, ['notnull' => false]);
+        // identity of the stored object recorded before the first copy/removal ('' = nothing was stored, null =
+        // the storage reports none): the removal is skipped when another object took over the name
+        $table->addColumn('version', Types::STRING, ['length' => 255, 'notnull' => false]);
+        // stages of a row, each one set once and never repeated:
+        // archived = the file was copied to the archive of this operation (archive rows only);
+        // removed = the file left the storage: a retry (e.g. after a failing listener) must not remove the path
+        //   again, it may belong to a newer file by now;
+        // invalidated = the derived data was dropped (FileInvalidationEvent). The row is deleted only after that.
+        $table->addColumn('archived', Types::INTEGER, ['default' => 0]);
         $table->addColumn('removed', Types::INTEGER, ['default' => 0]);
+        $table->addColumn('invalidated', Types::INTEGER, ['default' => 0]);
         $table->addColumn('attempts', Types::INTEGER, ['default' => 0]);
         $table->addColumn('available_at', Types::BIGINT, ['default' => 0]);
         $table->addColumn('locked_until', Types::BIGINT, ['default' => 0]);
@@ -80,13 +90,22 @@ final class Outbox implements ResetInterface
     {
         $id = \bin2hex(\random_bytes(16));
 
+        try {
+            $uri = $this->handler->resolveUri($storage, $path);
+        } catch (\Throwable) {
+            $uri = null; // resolved again when the row is processed; a failure then is retried
+        }
+
         $connection->insert(self::TABLE, [
             'id' => $id,
             'operation' => $operation,
             'storage' => $storage,
             'entity_class' => $entityClass,
             'path' => $path,
+            'uri' => $uri,
+            'archived' => 0,
             'removed' => 0,
+            'invalidated' => 0,
             'attempts' => 0,
             'available_at' => 0,
             'locked_until' => 0,
@@ -126,23 +145,46 @@ final class Outbox implements ResetInterface
     }
 
     /**
-     * Processes due rows and returns the number of operations completed. Does nothing inside a
+     * Processes one batch of due rows and returns the number of operations completed. Does nothing inside a
      * transaction: only committed rows may be acted upon.
      */
     public function drain(Connection $connection, ?int $now = null, int $limit = 100): int
     {
+        return $this->batch($connection, $now, $limit)[1];
+    }
+
+    /**
+     * Processes batch after batch until no due row is left (rows that failed are not due until their backoff
+     * ends) and returns the number of operations completed.
+     */
+    public function drainAll(Connection $connection, ?int $now = null): int
+    {
+        $total = 0;
+        do {
+            [$attempted, $done] = $this->batch($connection, $now, 100);
+            $total += $done;
+        } while ($attempted > 0);
+
+        return $total;
+    }
+
+    /**
+     * @return array{int, int} rows attempted, rows completed
+     */
+    private function batch(Connection $connection, ?int $now, int $limit): array
+    {
         if ($connection->getTransactionNestingLevel() > 0) {
-            return 0;
+            return [0, 0];
         }
 
         $now ??= \time();
-        /** @var list<array{id: string, operation: string, storage: string, path: string, removed: int|string, attempts: int|string}> $rows */
+        /** @var list<array{id: string, operation: string, storage: string, path: string, uri: string|null, version: string|null, archived: int|string, removed: int|string, invalidated: int|string, attempts: int|string}> $rows */
         $rows = $connection->fetchAllAssociative(
-            'SELECT id, operation, storage, path, removed, attempts FROM '.self::TABLE.' WHERE available_at <= ? AND locked_until <= ? ORDER BY created_at, id LIMIT '.$limit,
+            'SELECT id, operation, storage, path, uri, version, archived, removed, invalidated, attempts FROM '.self::TABLE.' WHERE available_at <= ? AND locked_until <= ? ORDER BY created_at, id LIMIT '.$limit,
             [$now, $now],
         );
 
-        $done = 0;
+        $attempted = $done = 0;
         foreach ($rows as $row) {
             // atomic claim: a concurrent drainer gets 0 affected rows and skips the row
             $claimed = $connection->executeStatement(
@@ -153,6 +195,7 @@ final class Outbox implements ResetInterface
                 continue;
             }
 
+            ++$attempted;
             try {
                 $this->process($row, $connection);
                 $connection->delete(self::TABLE, ['id' => $row['id']]);
@@ -175,7 +218,7 @@ final class Outbox implements ResetInterface
             }
         }
 
-        return $done;
+        return [$attempted, $done];
     }
 
     public function reset(): void
@@ -186,34 +229,48 @@ final class Outbox implements ResetInterface
     }
 
     /**
-     * @param array{id: string, operation: string, storage: string, path: string, removed: int|string} $row
+     * Runs the stages of a row in order; each finished stage is recorded in the row before the next one starts,
+     * so a retry (even in another process, even without the entity) continues where the previous attempt stopped.
+     * A crash between a stage and its record repeats that stage: every stage is idempotent.
+     *
+     * @param array{id: string, operation: string, storage: string, path: string, uri: string|null, version: string|null, archived: int|string, removed: int|string, invalidated: int|string} $row
      */
     private function process(array $row, Connection $connection): void
     {
-        if (self::ARCHIVE === $row['operation']) {
-            $this->handler->archive($row['storage'], $row['path']);
+        $id = $row['id'];
+        $mark = static function (string $stage, int|string $value = 1) use ($connection, $id): void {
+            $connection->update(self::TABLE, [$stage => $value], ['id' => $id]);
+        };
 
-            return;
+        $version = $row['version'];
+        if (null === $version && null !== ($version = $this->handler->version($row['storage'], $row['path']))) {
+            $mark('version', $version);
         }
 
-        if (1 === (int) $row['removed']) {
-            return;
+        if (1 !== (int) $row['removed']) {
+            if (self::ARCHIVE === $row['operation'] && 1 !== (int) $row['archived']) {
+                // throws (the source stays, the row is retried) when the copy fails
+                $this->handler->copyToArchive($row['storage'], $row['path'], $id);
+                $mark('archived');
+            }
+
+            // a different object under the same name (version changed, or the file was absent) is not ours to remove
+            if (null === $version || ('' !== $version && $this->handler->version($row['storage'], $row['path']) === $version)) {
+                // pre/post remove events are dispatched only while the originating entity is still in memory
+                if (self::REMOVE === $row['operation'] && null !== ($entity = $this->entities[$id] ?? null)) {
+                    $this->handler->remove($entity, $row['storage'], $row['path'], static function () use ($mark): void {
+                        $mark('removed');
+                    });
+                } else {
+                    $this->handler->discard($row['storage'], $row['path']);
+                }
+            }
+            $mark('removed');
         }
 
-        // pre/post remove events are dispatched only while the originating entity is still in memory
-        if (null !== ($entity = $this->entities[$row['id']] ?? null)) {
-            $this->handler->remove(
-                $entity,
-                $row['storage'],
-                $row['path'],
-                static function () use ($connection, $row): void {
-                    $connection->update(self::TABLE, ['removed' => 1], ['id' => $row['id']]);
-                },
-            );
-
-            return;
+        if (1 !== (int) $row['invalidated']) {
+            $this->handler->invalidate($id, $row['storage'], $row['path'], $row['uri'], '' === $version ? null : $version);
+            $mark('invalidated');
         }
-
-        $this->handler->discard($row['storage'], $row['path']);
     }
 }

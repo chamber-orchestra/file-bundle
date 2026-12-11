@@ -1,0 +1,348 @@
+<?php
+
+declare(strict_types=1);
+
+/*
+ * This file is part of the ChamberOrchestra package.
+ *
+ * For the full copyright and license information, please view the LICENSE
+ * file that was distributed with this source code.
+ */
+
+namespace Tests\Integrational;
+
+use ChamberOrchestra\FileBundle\Command\OutboxProcessCommand;
+use ChamberOrchestra\FileBundle\Events\FileInvalidationEvent;
+use ChamberOrchestra\FileBundle\Outbox\Outbox;
+use ChamberOrchestra\FileBundle\Storage\StorageResolver;
+use Doctrine\DBAL\Connection;
+use Doctrine\ORM\EntityManagerInterface;
+use Doctrine\ORM\Tools\SchemaTool;
+use Symfony\Bundle\FrameworkBundle\Test\KernelTestCase;
+use Symfony\Component\Console\Tester\CommandTester;
+use Symfony\Component\HttpFoundation\File\UploadedFile;
+use Tests\Fixtures\Entity\UploadableArchiveEntity;
+use Tests\Fixtures\Entity\UploadableOriginEntity;
+use Tests\Support\FlakyStorage;
+
+/**
+ * Recovery of the durable cleanup: the stages of a row (archived / removed / invalidated) survive failures and
+ * restarts, and a retry never touches an object that took over the name.
+ */
+class OutboxRecoveryTest extends KernelTestCase
+{
+    private EntityManagerInterface $em;
+    private string $uploadPath;
+    private string $archivePath;
+    private FlakyStorage $storage;
+    /** @var list<FileInvalidationEvent> */
+    private array $invalidated = [];
+    private int $invalidationFailures = 0;
+
+    protected static function getKernelClass(): string
+    {
+        return TestKernel::class;
+    }
+
+    protected function setUp(): void
+    {
+        $this->boot();
+        $this->uploadPath = \realpath(\sys_get_temp_dir()).'/file_bundle_test';
+        $this->archivePath = \realpath(\sys_get_temp_dir()).'/file_bundle_test_archive';
+        $this->removeDirectory($this->uploadPath);
+        $this->removeDirectory($this->archivePath);
+        \mkdir($this->uploadPath, 0777, true);
+
+        $tool = new SchemaTool($this->em);
+        $classes = $this->em->getMetadataFactory()->getAllMetadata();
+        $tool->dropSchema($classes);
+        $tool->createSchema($classes);
+    }
+
+    protected function tearDown(): void
+    {
+        parent::tearDown();
+        $this->removeDirectory($this->uploadPath);
+        $this->removeDirectory($this->archivePath);
+    }
+
+    /** boots a fresh kernel = a new process: nothing of the previous one survives but the database and the disk */
+    private function boot(): void
+    {
+        self::ensureKernelShutdown();
+        self::bootKernel();
+        $container = self::getContainer();
+        $this->em = $container->get('doctrine.orm.entity_manager');
+
+        $resolver = $container->get(StorageResolver::class);
+        $this->storage = new FlakyStorage($resolver->get('default'));
+        $resolver->add('default', $this->storage);
+
+        $this->invalidated = [];
+        $this->invalidationFailures = 0;
+        $container->get('event_dispatcher')->addListener(FileInvalidationEvent::class, function (FileInvalidationEvent $event): void {
+            if ($this->invalidationFailures > 0) {
+                --$this->invalidationFailures;
+
+                throw new \RuntimeException('purge down');
+            }
+            $this->invalidated[] = $event;
+        });
+    }
+
+    private function outbox(): Outbox
+    {
+        return self::getContainer()->get(Outbox::class);
+    }
+
+    private function conn(): Connection
+    {
+        return $this->em->getConnection();
+    }
+
+    private function persistWithFile(string $class, string $content, string $name): UploadableArchiveEntity|UploadableOriginEntity
+    {
+        $entity = new $class();
+        $this->attach($entity, $content, $name);
+        $this->em->persist($entity);
+        $this->em->flush();
+
+        return $entity;
+    }
+
+    private function attach(UploadableArchiveEntity|UploadableOriginEntity $entity, string $content, string $name): void
+    {
+        $tmp = \tempnam(\sys_get_temp_dir(), 'upload');
+        \file_put_contents($tmp, $content);
+        $entity->setFile(new UploadedFile($tmp, $name, 'text/plain', null, true));
+    }
+
+    /** @return list<string> contents of every archived file */
+    private function archived(): array
+    {
+        $found = [];
+        if (!\is_dir($this->archivePath)) {
+            return $found;
+        }
+        foreach (new \RecursiveIteratorIterator(new \RecursiveDirectoryIterator($this->archivePath, \FilesystemIterator::SKIP_DOTS)) as $file) {
+            \assert($file instanceof \SplFileInfo);
+            $found[] = (string) \file_get_contents($file->getPathname());
+        }
+        \sort($found);
+
+        return $found;
+    }
+
+    private function rows(): int
+    {
+        return (int) $this->conn()->fetchOne('SELECT COUNT(*) FROM chamber_file_outbox');
+    }
+
+    public function testFailingNewDownloadNeverDeletesTheNewVersionBehindAnOldArchive(): void
+    {
+        $old = $this->persistWithFile(UploadableArchiveEntity::class, 'old', 'doc.pdf');
+        $path = $old->getFilePath();
+        $this->attach($old, 'other', 'other.pdf');
+        $this->em->flush(); // archives and removes "old"; its archive stays
+        self::assertSame(['old'], $this->archived());
+
+        // the freed name is taken by the new version
+        $new = $this->persistWithFile(UploadableArchiveEntity::class, 'new', 'doc.pdf');
+        self::assertSame($path, $new->getFilePath());
+
+        $this->storage->failDownload = 1;
+        $this->attach($new, 'third', 'third.pdf');
+        $this->em->flush();
+
+        self::assertSame('new', \file_get_contents($this->uploadPath.$path), 'the new source must survive a failed copy');
+        self::assertSame(['old'], $this->archived(), 'no partial file, the old archive is not taken for the copy');
+        self::assertSame(1, $this->rows(), 'the task stays for a retry');
+
+        self::assertSame(1, $this->outbox()->drain($this->conn(), \time() + 86400));
+        self::assertFileDoesNotExist($this->uploadPath.$path);
+        self::assertSame(['new', 'old'], $this->archived());
+        self::assertSame(0, $this->rows());
+    }
+
+    public function testCopyDoneButRemovalFailingIsFinishedByTheRetryWithoutCopyingAgain(): void
+    {
+        $e = $this->persistWithFile(UploadableArchiveEntity::class, 'payload', 'doc.pdf');
+        $path = $e->getFilePath();
+
+        $this->storage->failRemove = 1;
+        $this->attach($e, 'other', 'other.pdf');
+        $this->em->flush();
+
+        self::assertFileExists($this->uploadPath.$path);
+        self::assertSame(['payload'], $this->archived());
+        self::assertSame(1, $this->rows());
+        self::assertSame(1, $this->storage->downloads);
+
+        self::assertSame(1, $this->outbox()->drain($this->conn(), \time() + 86400));
+        self::assertFileDoesNotExist($this->uploadPath.$path);
+        self::assertSame(1, $this->storage->downloads, 'the finished copy is not repeated');
+        self::assertSame(['payload'], $this->archived());
+        self::assertSame(0, $this->rows());
+    }
+
+    public function testRestartBetweenCopyAndRemovalIsFinishedByTheCommand(): void
+    {
+        $e = $this->persistWithFile(UploadableArchiveEntity::class, 'payload', 'doc.pdf');
+        $path = $e->getFilePath();
+        $this->storage->failRemove = 1;
+        $this->attach($e, 'other', 'other.pdf');
+        $this->em->flush();
+        self::assertFileExists($this->uploadPath.$path);
+
+        $this->boot(); // another process
+        $this->conn()->executeStatement('UPDATE chamber_file_outbox SET available_at = 0');
+        $tester = new CommandTester(self::getContainer()->get(OutboxProcessCommand::class));
+        $tester->execute([]);
+
+        self::assertStringContainsString('Processed 1', $tester->getDisplay());
+        self::assertFileDoesNotExist($this->uploadPath.$path);
+        self::assertSame(0, $this->storage->downloads, 'the new process does not copy again');
+        self::assertSame(['payload'], $this->archived());
+        self::assertSame(1, \count($this->invalidated));
+        self::assertSame(0, $this->rows());
+    }
+
+    public function testNewObjectThatTookTheNameBetweenAttemptsIsNotRemoved(): void
+    {
+        $e = $this->persistWithFile(UploadableArchiveEntity::class, 'old', 'doc.pdf');
+        $path = $e->getFilePath();
+        $this->storage->failRemove = 1;
+        $this->attach($e, 'other', 'other.pdf');
+        $this->em->flush();
+        self::assertFileExists($this->uploadPath.$path);
+
+        // a different object is stored under the same name before the retry
+        \unlink($this->uploadPath.$path);
+        \file_put_contents($this->uploadPath.$path, 'newer and longer content');
+
+        $this->outbox()->drain($this->conn(), \time() + 86400);
+
+        self::assertSame('newer and longer content', \file_get_contents($this->uploadPath.$path));
+        self::assertSame(0, $this->rows());
+    }
+
+    public function testTwoProcessorsOfTheSameRowFinishCleanly(): void
+    {
+        $e = $this->persistWithFile(UploadableArchiveEntity::class, 'payload', 'doc.pdf');
+        $path = $e->getFilePath();
+        $this->storage->failRemove = 1;
+        $this->attach($e, 'other', 'other.pdf');
+        $this->em->flush();
+
+        // the lease of the first processor "expires": a second one takes the row over in the middle of the copy
+        $later = \time() + 86400;
+        $this->storage->onDownload = function () use ($later): void {
+            $this->storage->onDownload = null;
+            $this->outbox()->drain($this->conn(), $later + 1000);
+        };
+        $this->outbox()->drain($this->conn(), $later);
+
+        self::assertFileDoesNotExist($this->uploadPath.$path);
+        self::assertSame(['payload'], $this->archived());
+        self::assertSame(0, $this->rows());
+    }
+
+    public function testRemovalIsNotDoneUntilTheInvalidationSucceeded(): void
+    {
+        $e = $this->persistWithFile(UploadableOriginEntity::class, 'x', 'a.txt');
+        $path = $e->getFilePath();
+        $this->invalidationFailures = 1;
+        $this->attach($e, 'y', 'b.txt');
+        $this->em->flush();
+
+        self::assertFileDoesNotExist($this->uploadPath.$path);
+        self::assertSame(1, $this->rows(), 'not complete: the derived data was not invalidated');
+        $row = $this->conn()->fetchAssociative('SELECT removed, invalidated FROM chamber_file_outbox');
+        self::assertSame([1, 0], [(int) $row['removed'], (int) $row['invalidated']]);
+
+        // retry in "another process": no entity, the file is already gone and a newer object holds the name
+        $this->boot();
+        \file_put_contents($this->uploadPath.$path, 'newer');
+        self::assertSame(1, $this->outbox()->drain($this->conn(), \time() + 86400));
+
+        self::assertSame('newer', \file_get_contents($this->uploadPath.$path));
+        self::assertCount(1, $this->invalidated);
+        self::assertSame($path, $this->invalidated[0]->relativePath);
+        self::assertSame('/uploads'.$path, $this->invalidated[0]->resolvedUri);
+        self::assertSame(0, $this->rows());
+    }
+
+    public function testFailedRemovalIsRetriedWithoutEntityAndInvalidatesOnce(): void
+    {
+        $e = $this->persistWithFile(UploadableOriginEntity::class, 'x', 'a.txt');
+        $path = $e->getFilePath();
+        $this->storage->failRemove = 1;
+        $this->attach($e, 'y', 'b.txt');
+        $this->em->flush();
+        self::assertFileExists($this->uploadPath.$path);
+        self::assertSame([], $this->invalidated);
+
+        $this->boot();
+        self::assertSame(1, $this->outbox()->drain($this->conn(), \time() + 86400));
+
+        self::assertFileDoesNotExist($this->uploadPath.$path);
+        self::assertCount(1, $this->invalidated);
+        self::assertSame(0, $this->rows());
+        // redelivery of a finished row does nothing more
+        self::assertSame(0, $this->outbox()->drain($this->conn(), \time() + 86400));
+        self::assertCount(1, $this->invalidated);
+    }
+
+    public function testRolledBackTransactionPublishesNoInvalidation(): void
+    {
+        $e = $this->persistWithFile(UploadableOriginEntity::class, 'x', 'a.txt');
+        $this->em->beginTransaction();
+        $this->attach($e, 'y', 'b.txt');
+        $this->em->flush();
+        $this->em->rollback();
+        $this->outbox()->drainWritten();
+
+        self::assertSame([], $this->invalidated);
+        self::assertSame(0, $this->rows());
+    }
+
+    public function testQueueLargerThanOneBatchIsCompletedByTheCommandEvenWhenTheFirstBatchFails(): void
+    {
+        $outbox = $this->outbox();
+        $this->conn()->beginTransaction();
+        for ($i = 0; $i < 150; ++$i) {
+            \file_put_contents($this->uploadPath.'/f'.$i, 'x');
+            $outbox->enqueue($this->conn(), Outbox::REMOVE, 'default', new \stdClass(), \stdClass::class, '/f'.$i);
+        }
+        $this->conn()->commit();
+        $this->conn()->executeStatement('UPDATE chamber_file_outbox SET created_at = CAST(SUBSTRING(path FROM 3) AS INT)');
+
+        $this->storage->failRemove = 100; // the whole first batch fails
+        $tester = new CommandTester(self::getContainer()->get(OutboxProcessCommand::class));
+        $tester->execute([]);
+
+        self::assertStringContainsString('Processed 50', $tester->getDisplay());
+        self::assertSame(100, $this->rows());
+        self::assertSame(100, (int) $this->conn()->fetchOne('SELECT COUNT(*) FROM chamber_file_outbox WHERE attempts = 1'));
+
+        $this->conn()->executeStatement('UPDATE chamber_file_outbox SET available_at = 0');
+        $tester->execute([]);
+        self::assertStringContainsString('Processed 100', $tester->getDisplay());
+        self::assertSame(0, $this->rows());
+        self::assertCount(150, $this->invalidated);
+    }
+
+    private function removeDirectory(string $dir): void
+    {
+        if (!\is_dir($dir)) {
+            return;
+        }
+        foreach (\scandir($dir) as $item) {
+            if ('.' === $item || '..' === $item) {
+                continue;
+            }
+            \is_dir($dir.'/'.$item) ? $this->removeDirectory($dir.'/'.$item) : \unlink($dir.'/'.$item);
+        }
+        \rmdir($dir);
+    }
+}

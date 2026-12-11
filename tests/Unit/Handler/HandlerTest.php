@@ -306,28 +306,60 @@ class HandlerTest extends TestCase
         $this->handler->remove(new \stdClass(), 'default', null);
     }
 
-    public function testArchiveIsIdempotentAndLeavesNoPartialFiles(): void
+    public function testCopyToArchiveBelongsToTheOperationAndIgnoresAnExistingNamesake(): void
     {
         $root = \sys_get_temp_dir().'/file_bundle_archive_idem_'.\bin2hex(\random_bytes(4));
         \mkdir($root.'/store', 0777, true);
+        \mkdir($root.'/archive/oldoperation0000000000', 0777, true);
+        \file_put_contents($root.'/archive/a.txt', 'legacy archive of an older version');
         \file_put_contents($root.'/store/a.txt', 'payload');
 
         $resolver = new StorageResolver();
         $resolver->add('default', new \ChamberOrchestra\FileBundle\Storage\FileSystemStorage($root.'/store'));
         $handler = new Handler($resolver, $this->dispatcher, $root.'/archive');
+        $op = \str_repeat('ab', 16);
 
-        $handler->archive('default', '/a.txt');
-        self::assertSame('payload', \file_get_contents($root.'/archive/a.txt'));
-        self::assertFileDoesNotExist($root.'/store/a.txt');
+        $target = $handler->copyToArchive('default', '/a.txt', $op);
+        self::assertSame($root.'/archive/'.$op.'/a.txt', $target);
+        self::assertSame('payload', \file_get_contents($target));
+        self::assertFileExists($root.'/store/a.txt', 'copying does not remove the source');
 
-        // retry after the source is gone: the archive is kept, nothing fails
-        $handler->archive('default', '/a.txt');
-        self::assertSame('payload', \file_get_contents($root.'/archive/a.txt'));
-        self::assertSame(['.', '..', 'a.txt'], \scandir($root.'/archive'));
+        // repeating overwrites only its own result and leaves no partial file
+        $handler->copyToArchive('default', '/a.txt', $op);
+        self::assertSame(['.', '..', 'a.txt'], \scandir($root.'/archive/'.$op));
+        self::assertSame('legacy archive of an older version', \file_get_contents($root.'/archive/a.txt'));
 
-        // never archived and gone: a real failure
+        // a source that cannot be copied is an error even though an archive of the name exists
         $this->expectException(RuntimeException::class);
-        $handler->archive('default', '/missing.txt');
+        $handler->copyToArchive('default', '/missing.txt', $op);
+    }
+
+    public function testCopyToArchiveRejectsUnsafeInput(): void
+    {
+        $handler = new Handler(new StorageResolver(), $this->dispatcher, \sys_get_temp_dir().'/file_bundle_archive_bad');
+
+        try {
+            $handler->copyToArchive('default', '/a.txt', '../evil');
+            self::fail('operation id');
+        } catch (RuntimeException) {
+        }
+
+        $this->expectException(RuntimeException::class);
+        $handler->copyToArchive('default', '/../a.txt', \str_repeat('ab', 16));
+    }
+
+    public function testArchiveCopiesThenRemoves(): void
+    {
+        $root = \sys_get_temp_dir().'/file_bundle_archive_all_'.\bin2hex(\random_bytes(4));
+        \mkdir($root.'/store', 0777, true);
+        \file_put_contents($root.'/store/a.txt', 'payload');
+
+        $resolver = new StorageResolver();
+        $resolver->add('default', new \ChamberOrchestra\FileBundle\Storage\FileSystemStorage($root.'/store'));
+        (new Handler($resolver, $this->dispatcher, $root.'/archive'))->archive('default', '/a.txt', \str_repeat('cd', 16));
+
+        self::assertSame('payload', \file_get_contents($root.'/archive/'.\str_repeat('cd', 16).'/a.txt'));
+        self::assertFileDoesNotExist($root.'/store/a.txt');
     }
 
     public function testUploadRejectsActiveContentUnlessTheStorageAllowsIt(): void
