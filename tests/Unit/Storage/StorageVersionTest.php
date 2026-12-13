@@ -66,4 +66,52 @@ class StorageVersionTest extends TestCase
         $objects['k'] = ['ETag' => '"abc"', 'LastModified' => new \DateTimeImmutable('@1700000009')];
         self::assertSame('abc||1700000009', $storage->version('k'), 'same content, new object');
     }
+
+    /**
+     * @param list<array<string, mixed>> $calls
+     */
+    private function recordingClient(array &$calls, int $deleteStatus = 204): S3Client
+    {
+        return new S3Client([
+            'region' => 'us-east-1',
+            'version' => 'latest',
+            'credentials' => ['key' => 'k', 'secret' => 's'],
+            'handler' => static function (CommandInterface $command) use (&$calls) {
+                $calls[] = ['name' => $command->getName()] + $command->toArray();
+
+                return Create::promiseFor(new Result([]));
+            },
+        ]);
+    }
+
+    public function testRemoveIfVersionKeepsTheEtagPreconditionForTheSuspendedVersioningNullVersion(): void
+    {
+        $calls = [];
+        $storage = new S3Storage($this->recordingClient($calls), 'b');
+
+        $storage->removeIfVersion('k', 'abc|null|1700000000');
+
+        self::assertSame('"abc"', $calls[0]['IfMatch'] ?? null, 'the "null" version id is reused by replacements, it is not unique');
+    }
+
+    public function testRemoveIfVersionDeletesAUniqueVersionByItsId(): void
+    {
+        $calls = [];
+        $storage = new S3Storage($this->recordingClient($calls), 'b');
+
+        $storage->removeIfVersion('k', 'abc|v123|1700000000');
+
+        self::assertSame('v123', $calls[0]['VersionId'] ?? null);
+    }
+
+    public function testDownloadIfVersionSendsNoEmptyIfMatchWhenThereIsNoEtag(): void
+    {
+        $calls = [];
+        $storage = new S3Storage($this->recordingClient($calls), 'b');
+
+        $storage->downloadIfVersion('/k', \sys_get_temp_dir().'/dl_'.\bin2hex(\random_bytes(4)), '|v123|1700000000');
+
+        self::assertArrayNotHasKey('IfMatch', $calls[0]);
+        self::assertSame('v123', $calls[0]['VersionId'] ?? null);
+    }
 }

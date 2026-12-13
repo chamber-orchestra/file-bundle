@@ -127,12 +127,14 @@ readonly class S3Storage implements StorageInterface, VersionAwareStorageInterfa
 
     /**
      * A bucket with versioning deletes exactly the recorded version (a newer replacement is untouched); otherwise the
-     * delete is conditional on the ETag (If-Match), which S3 evaluates atomically with the delete.
+     * delete is conditional on the ETag (If-Match), which S3 evaluates atomically with the delete. The version id
+     * "null" of a bucket with suspended versioning is not unique (every replacement reuses it), so it is treated as
+     * no version id: the ETag precondition is kept.
      */
     public function removeIfVersion(string $resolvedPath, string $version): bool
     {
         [$etag, $versionId] = $this->parseVersion($version);
-        $params = ['Bucket' => $this->bucket, 'Key' => $resolvedPath] + ('' !== $versionId ? ['VersionId' => $versionId] : ['IfMatch' => '"'.$etag.'"']);
+        $params = ['Bucket' => $this->bucket, 'Key' => $resolvedPath] + ('' !== $versionId && 'null' !== $versionId ? ['VersionId' => $versionId] : ['IfMatch' => '"'.$etag.'"']);
 
         try {
             $this->client->deleteObject($params);
@@ -155,7 +157,7 @@ readonly class S3Storage implements StorageInterface, VersionAwareStorageInterfa
         [$etag, $versionId] = $this->parseVersion($version);
 
         try {
-            $this->fetch($relativePath, $targetPath, ['IfMatch' => '"'.$etag.'"'] + ('' !== $versionId ? ['VersionId' => $versionId] : []));
+            $this->fetch($relativePath, $targetPath, ('' !== $etag ? ['IfMatch' => '"'.$etag.'"'] : []) + ('' !== $versionId ? ['VersionId' => $versionId] : []));
         } catch (RuntimeException $e) {
             $previous = $e->getPrevious();
             if ($previous instanceof S3Exception && (412 === $previous->getStatusCode() || \in_array($previous->getAwsErrorCode(), ['PreconditionFailed', 'NoSuchKey', 'NoSuchVersion'], true))) {
@@ -174,6 +176,11 @@ readonly class S3Storage implements StorageInterface, VersionAwareStorageInterfa
         [$etag, $versionId] = \explode('|', $version, 3) + ['', '', ''];
         if ('' === $etag && '' === $versionId) {
             throw new RuntimeException('The recorded version of the object carries neither an ETag nor a version id, a conditional operation is impossible.');
+        }
+
+        // a conditional delete of the "null" version without an ETag cannot be made safe
+        if ('' === $etag && 'null' === $versionId) {
+            throw new RuntimeException('The recorded version of the object is the unversioned "null" version without an ETag, a conditional operation is impossible.');
         }
 
         return [$etag, $versionId];
