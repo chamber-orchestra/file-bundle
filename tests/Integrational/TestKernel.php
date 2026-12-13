@@ -44,7 +44,7 @@ class TestKernel extends Kernel
             $container->loadFromExtension('doctrine', [
                 // FILE_TEST_DB_URL selects another platform (e.g. a dedicated PostgreSQL database)
                 'dbal' => [
-                    'url' => \getenv('FILE_TEST_DB_URL') ?: 'sqlite:///:memory:',
+                    'url' => self::databaseUrl(),
                 ],
                 'orm' => [
                     'auto_mapping' => false,
@@ -73,9 +73,32 @@ class TestKernel extends Kernel
         });
     }
 
+    /**
+     * SQLite in memory is private to one connection, so a kernel rebooted to simulate a restart would lose its tables:
+     * the default is a file of its own per test process, removed at exit.
+     */
+    public static function databaseUrl(): string
+    {
+        if (false !== ($url = \getenv('FILE_TEST_DB_URL')) && '' !== $url) {
+            return $url;
+        }
+
+        $file = \sys_get_temp_dir().'/file_bundle_test_'.\getmypid().'.sqlite';
+        static $registered = false;
+        if (!$registered) {
+            $registered = true;
+            \register_shutdown_function(static function () use ($file): void {
+                @\unlink($file);
+            });
+        }
+
+        return 'sqlite:///'.$file;
+    }
+
     public function getCacheDir(): string
     {
-        return \sys_get_temp_dir().'/file_bundle_test_cache/'.$this->environment;
+        // the database URL is compiled into the container
+        return \sys_get_temp_dir().'/file_bundle_test_cache/'.$this->environment.'_'.\md5(self::databaseUrl());
     }
 
     public function getLogDir(): string

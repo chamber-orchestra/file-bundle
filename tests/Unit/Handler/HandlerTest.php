@@ -15,12 +15,14 @@ use ChamberOrchestra\FileBundle\Events\PostRemoveEvent;
 use ChamberOrchestra\FileBundle\Events\PostUploadEvent;
 use ChamberOrchestra\FileBundle\Events\PreRemoveEvent;
 use ChamberOrchestra\FileBundle\Events\PreUploadEvent;
+use ChamberOrchestra\FileBundle\Exception\OwnershipLostException;
 use ChamberOrchestra\FileBundle\Exception\RuntimeException;
 use ChamberOrchestra\FileBundle\Handler\Handler;
 use ChamberOrchestra\FileBundle\Mapping\Attribute\Uploadable;
 use ChamberOrchestra\FileBundle\Mapping\Configuration\UploadableConfiguration;
 use ChamberOrchestra\FileBundle\Storage\StorageInterface;
 use ChamberOrchestra\FileBundle\Storage\StorageResolver;
+use ChamberOrchestra\FileBundle\Storage\VersionAwareStorageInterface;
 use ChamberOrchestra\MetadataBundle\Mapping\ExtensionMetadataInterface;
 use PHPUnit\Framework\MockObject\MockObject;
 use PHPUnit\Framework\TestCase;
@@ -399,5 +401,94 @@ class HandlerTest extends TestCase
         $handler->upload($this->metadata, $entity, 'filePath');
 
         @\unlink($tmpFile);
+    }
+
+    /** @return array{Handler, StorageInterface&VersionAwareStorageInterface&MockObject, \ArrayObject<int, object>} */
+    private function versionedHandler(): array
+    {
+        $storage = $this->createMockForIntersectionOfInterfaces([StorageInterface::class, VersionAwareStorageInterface::class]);
+        $storage->method('resolvePath')->willReturnCallback(static fn (string $p): string => '/root'.$p);
+        $storage->method('resolveUri')->willReturn(null);
+        $resolver = new StorageResolver();
+        $resolver->add('v', $storage);
+        $events = new \ArrayObject();
+        $dispatcher = $this->createMock(EventDispatcherInterface::class);
+        $dispatcher->method('dispatch')->willReturnCallback(static function (object $e) use ($events): object {
+            $events[] = $e;
+
+            return $e;
+        });
+
+        return [new Handler($resolver, $dispatcher, \sys_get_temp_dir().'/file_bundle_archive_test'), $storage, $events];
+    }
+
+    public function testRemoveWithVersionIsConditionalAndNeverUnconditional(): void
+    {
+        [$handler, $storage] = $this->versionedHandler();
+        $storage->expects(self::never())->method('remove');
+        $storage->expects(self::once())->method('removeIfVersion')->with('/root/a.txt', 'v1')->willReturn(true);
+
+        $handler->remove(new \stdClass(), 'v', '/a.txt', null, 'v1');
+    }
+
+    public function testLostOwnershipPropagatesAndSkipsThePostRemoveEvent(): void
+    {
+        [$handler, $storage, $events] = $this->versionedHandler();
+        $storage->method('removeIfVersion')->willThrowException(new OwnershipLostException('replaced'));
+
+        try {
+            $handler->remove(new \stdClass(), 'v', '/a.txt', null, 'v1');
+            self::fail('expected OwnershipLostException');
+        } catch (OwnershipLostException) {
+        }
+
+        self::assertSame([PreRemoveEvent::class], \array_map(static fn (object $e): string => $e::class, $events->getArrayCopy()));
+    }
+
+    public function testDiscardAndCopyToArchiveUseTheConditionalOperations(): void
+    {
+        [$handler, $storage] = $this->versionedHandler();
+        $storage->expects(self::never())->method('remove');
+        $storage->expects(self::never())->method('download');
+        $storage->expects(self::once())->method('removeIfVersion')->with('/root/a.txt', 'v1');
+        $storage->expects(self::once())->method('downloadIfVersion')->willReturnCallback(static function (string $path, string $target, string $version): void {
+            self::assertSame(['/a.txt', 'v1'], [$path, $version]);
+            \file_put_contents($target, 'copy');
+        });
+
+        $target = $handler->copyToArchive('v', '/a.txt', \bin2hex(\random_bytes(8)), 'v1');
+        $handler->discard('v', '/a.txt', 'v1');
+
+        self::assertSame('copy', \file_get_contents($target));
+        \unlink($target);
+    }
+
+    public function testCopyToArchiveLeavesNothingWhenTheObjectWasReplaced(): void
+    {
+        [$handler, $storage] = $this->versionedHandler();
+        $storage->method('downloadIfVersion')->willReturnCallback(static function (string $path, string $target): void {
+            \file_put_contents($target, 'replacement');
+
+            throw new OwnershipLostException('replaced');
+        });
+        $id = \bin2hex(\random_bytes(8));
+
+        try {
+            $handler->copyToArchive('v', '/a.txt', $id, 'v1');
+            self::fail('expected OwnershipLostException');
+        } catch (OwnershipLostException) {
+        }
+
+        self::assertSame([], \glob(\sys_get_temp_dir().'/file_bundle_archive_test/'.$id.'/*') ?: []);
+    }
+
+    public function testStorageWithoutVersionCapabilityKeepsTheUnconditionalRemoval(): void
+    {
+        $this->storage->method('resolvePath')->willReturn('/root/a.txt');
+        $this->storage->expects(self::once())->method('remove')->with('/root/a.txt');
+
+        self::assertFalse($this->handler->isVersioned('default'));
+        self::assertNull($this->handler->version('default', '/a.txt'));
+        $this->handler->discard('default', '/a.txt', 'ignored');
     }
 }

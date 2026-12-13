@@ -23,6 +23,7 @@ final class FlakyStorage implements StorageInterface, VersionAwareStorageInterfa
 {
     public int $failRemove = 0;
     public int $failDownload = 0;
+    public int $failVersion = 0;
     public int $downloads = 0;
     public int $removes = 0;
     /** @var (callable(): void)|null runs inside download(), after the counter was bumped */
@@ -83,7 +84,41 @@ final class FlakyStorage implements StorageInterface, VersionAwareStorageInterfa
     public function version(string $resolvedPath): string
     {
         \assert($this->inner instanceof VersionAwareStorageInterface);
+        if ($this->failVersion > 0) {
+            --$this->failVersion;
+
+            throw new \RuntimeException('HEAD timeout');
+        }
 
         return $this->inner->version($resolvedPath);
+    }
+
+    public function removeIfVersion(string $resolvedPath, string $version): bool
+    {
+        \assert($this->inner instanceof VersionAwareStorageInterface);
+        ++$this->removes;
+        if ($this->failRemove > 0) {
+            --$this->failRemove;
+            throw new \RuntimeException('storage down');
+        }
+
+        return $this->inner->removeIfVersion($resolvedPath, $version);
+    }
+
+    public function downloadIfVersion(string $relativePath, string $targetPath, string $version): void
+    {
+        \assert($this->inner instanceof VersionAwareStorageInterface);
+        ++$this->downloads;
+        if (null !== $this->onDownload) {
+            ($this->onDownload)();
+        }
+        if ($this->failDownload > 0) {
+            --$this->failDownload;
+            \file_put_contents($targetPath, 'partial');
+
+            throw new \RuntimeException('download failed');
+        }
+
+        $this->inner->downloadIfVersion($relativePath, $targetPath, $version);
     }
 }

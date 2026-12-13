@@ -16,6 +16,7 @@ use ChamberOrchestra\FileBundle\Events\PostRemoveEvent;
 use ChamberOrchestra\FileBundle\Events\PostUploadEvent;
 use ChamberOrchestra\FileBundle\Events\PreRemoveEvent;
 use ChamberOrchestra\FileBundle\Events\PreUploadEvent;
+use ChamberOrchestra\FileBundle\Exception\OwnershipLostException;
 use ChamberOrchestra\FileBundle\Exception\RuntimeException;
 use ChamberOrchestra\FileBundle\Mapping\Configuration\UploadableConfiguration;
 use ChamberOrchestra\FileBundle\Model\File;
@@ -113,8 +114,12 @@ class Handler
 
     /**
      * @param (callable(): void)|null $afterRemove called once the storage no longer holds the file, before PostRemoveEvent
+     * @param string|null             $version     identity of the object to remove (see version()); the removal is then conditional
+     *                                             on it, also against a replacement made by a PreRemoveEvent listener
+     *
+     * @throws OwnershipLostException another object holds the name (it is left alone, no PostRemoveEvent)
      */
-    public function remove(object $entity, string $storageName, ?string $relativePath, ?callable $afterRemove = null): void
+    public function remove(object $entity, string $storageName, ?string $relativePath, ?callable $afterRemove = null, ?string $version = null): void
     {
         if (null === $relativePath) {
             return;
@@ -126,7 +131,7 @@ class Handler
         $resolvedUri = $storage->resolveUri($relativePath);
 
         $this->dispatcher->dispatch(new PreRemoveEvent($entity, $relativePath, $resolvedPath, $resolvedUri));
-        $storage->remove($resolvedPath);
+        $this->removeStored($storage, $resolvedPath, $version);
         if (null !== $afterRemove) {
             $afterRemove();
         }
@@ -151,9 +156,10 @@ class Handler
      * Copies the file to the archive directory of one outbox operation (`<archive_path>/<operation id>/<path>`) and
      * returns the target. The target belongs to the operation alone: another file or an older archive under the
      * same name is never mistaken for this copy, and repeating the call overwrites only its own earlier result.
-     * A failure always throws (the source stays) and leaves no partial file.
+     * A failure always throws (the source stays) and leaves no partial file. With $version the copy is of the object
+     * of that identity only (OwnershipLostException otherwise).
      */
-    public function copyToArchive(string $storageName, string $relativePath, string $operationId): string
+    public function copyToArchive(string $storageName, string $relativePath, string $operationId, ?string $version = null): string
     {
         if (\str_contains($relativePath, '..')) {
             throw new RuntimeException(\sprintf('Path traversal detected: "%s" contains "..".', $relativePath));
@@ -175,7 +181,11 @@ class Handler
         $partial = $archiveTarget.'.'.\bin2hex(\random_bytes(4)).'.part';
 
         try {
-            $storage->download($relativePath, $partial);
+            if (null !== $version && $storage instanceof VersionAwareStorageInterface) {
+                $storage->downloadIfVersion($relativePath, $partial, $version);
+            } else {
+                $storage->download($relativePath, $partial);
+            }
 
             if (!\is_file($partial) || !\rename($partial, $archiveTarget)) {
                 throw new RuntimeException(\sprintf('Failed to move the archived file to "%s".', $archiveTarget));
@@ -199,6 +209,11 @@ class Handler
         $storage = $this->storageResolver->get($storageName);
 
         return $storage instanceof VersionAwareStorageInterface ? $storage->version($storage->resolvePath($relativePath)) : null;
+    }
+
+    public function isVersioned(string $storageName): bool
+    {
+        return $this->storageResolver->get($storageName) instanceof VersionAwareStorageInterface;
     }
 
     public function resolveUri(string $storageName, string $relativePath): ?string
@@ -227,10 +242,19 @@ class Handler
     /**
      * Removes a file without dispatching events (the owning entity is unavailable, e.g. on an outbox retry).
      */
-    public function discard(string $storageName, string $relativePath): void
+    public function discard(string $storageName, string $relativePath, ?string $version = null): void
     {
         $storage = $this->storageResolver->get($storageName);
-        $storage->remove($storage->resolvePath($relativePath));
+        $this->removeStored($storage, $storage->resolvePath($relativePath), $version);
+    }
+
+    private function removeStored(StorageInterface $storage, string $resolvedPath, ?string $version): void
+    {
+        if (null !== $version && $storage instanceof VersionAwareStorageInterface) {
+            $storage->removeIfVersion($resolvedPath, $version);
+        } else {
+            $storage->remove($resolvedPath);
+        }
     }
 
     public function inject(ExtensionMetadataInterface $metadata, object $object, string $fieldName): void

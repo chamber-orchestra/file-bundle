@@ -416,10 +416,16 @@ whichever process (flush, terminate, the command) continues the row:
    source and no partial file and the row is retried.
 2. `removed`: the file leaves the storage. The identity of the stored object (`VersionAwareStorageInterface`,
    implemented by the file system and S3 storages) is recorded when the row is written, inside the flush
-   transaction, and the copy and the removal are skipped when another object (or none: the source is already gone)
-   holds the name at the time of the attempt; the row then goes straight to stage 3. A storage without it keeps
-   only the `removed` flag. A row is processed from its state read after it was claimed (`available_at` and the
-   lease are checked by the claim), never from an earlier snapshot.
+   transaction. The archive copy and the removal are conditional on it, performed by the storage itself
+   (`downloadIfVersion()` / `removeIfVersion()`), not a check followed by an unconditional call: S3 sends `If-Match`
+   (ETag) or deletes exactly the recorded `VersionId`; the file system claims the file by an atomic rename, checks
+   the identity (inode, size, content hash) on the claimed file and only then unlinks it, otherwise puts it back
+   without overwriting. An object that took the name (also during a `PreRemoveEvent` listener) is left alone and
+   the row goes straight to stage 3. If the identity lookup fails at enqueue (`'?'` in `version`), the original is
+   unidentified and the file is left in the storage (logged), never removed later on the guess that whatever is
+   there is the original. A storage without the capability keeps only the `removed` flag. A row is processed from
+   its state read after it was claimed (`available_at` and the lease are checked by the claim), never from an
+   earlier snapshot. Custom `VersionAwareStorageInterface` implementations must provide the two conditional methods.
 3. `invalidated`: `FileInvalidationEvent` (operation id, storage, relative path, resolved path and URI, version) is
    dispatched; the image-bundle purges its variants from it. It needs no ORM entity, so it is delivered after a
    retry, from the command or another process as well. The row is deleted only after every listener returned; a

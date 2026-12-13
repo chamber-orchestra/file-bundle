@@ -11,6 +11,7 @@ declare(strict_types=1);
 
 namespace ChamberOrchestra\FileBundle\Outbox;
 
+use ChamberOrchestra\FileBundle\Exception\OwnershipLostException;
 use ChamberOrchestra\FileBundle\Handler\Handler;
 use Doctrine\DBAL\Connection;
 use Doctrine\DBAL\Schema\Schema;
@@ -32,6 +33,8 @@ final class Outbox implements ResetInterface
     public const string TABLE = 'chamber_file_outbox';
     public const string REMOVE = 'remove';
     public const string ARCHIVE = 'archive';
+    /** the identity lookup failed at enqueue: the object cannot be told from a replacement later, so it is never touched */
+    public const string VERSION_UNKNOWN = '?';
 
     private const int LEASE_SECONDS = 300;
     private const int MAX_BACKOFF_SECONDS = 3600;
@@ -65,8 +68,9 @@ final class Outbox implements ResetInterface
         $table->addColumn('path', Types::TEXT);
         // resolved URI at enqueue time: the invalidation of derived data needs no entity and no live configuration
         $table->addColumn('uri', Types::TEXT, ['notnull' => false]);
-        // identity of the stored object recorded before the first copy/removal ('' = nothing was stored, null =
-        // the storage reports none): the removal is skipped when another object took over the name
+        // identity of the stored object recorded at enqueue ('' = nothing was stored, null = the storage reports
+        // none, VERSION_UNKNOWN = the lookup failed): the copy and the removal are conditional on it, so an object
+        // that took over the name is never touched
         $table->addColumn('version', Types::STRING, ['length' => 255, 'notnull' => false]);
         // stages of a row, each one set once and never repeated:
         // archived = the file was copied to the archive of this operation (archive rows only);
@@ -102,8 +106,11 @@ final class Outbox implements ResetInterface
             // identity of the object the flush replaces/removes, taken inside the transaction: an object that takes
             // the name before the first attempt is not ours to touch
             $version = $this->handler->version($storage, $path);
-        } catch (\Throwable) {
-            $version = null; // recorded when the row is first processed
+        } catch (\Throwable $e) {
+            // not a "missing object" and not "unsupported": the original generation is unidentified. Taking the
+            // identity later would take over a replacement, so the row never touches the file.
+            $this->logger?->warning('File identity lookup failed, the file is left in the storage.', ['storage' => $storage, 'path' => $path, 'exception' => $e]);
+            $version = self::VERSION_UNKNOWN;
         }
 
         $connection->insert(self::TABLE, [
@@ -268,36 +275,41 @@ final class Outbox implements ResetInterface
             $connection->update(self::TABLE, [$stage => $value], ['id' => $id]);
         };
 
-        $version = $row['version'];
-        if (null === $version && null !== ($version = $this->handler->version($row['storage'], $row['path']))) {
-            $mark('version', $version);
-        }
-
-        // a different object under the same name (version changed, or the file was absent) is not ours to touch
-        $owned = fn (): bool => null === $version || ('' !== $version && $this->handler->version($row['storage'], $row['path']) === $version);
+        // null: the storage has no identity, the removal is unconditional (only the stages protect it)
+        $expected = $this->handler->isVersioned($row['storage']) ? ($row['version'] ?? self::VERSION_UNKNOWN) : null;
+        $touchable = null === $expected || ('' !== $expected && self::VERSION_UNKNOWN !== $expected);
 
         if (1 !== (int) $row['removed']) {
-            if (self::ARCHIVE === $row['operation'] && 1 !== (int) $row['archived'] && $owned()) {
-                // throws (the source stays, the row is retried) when the copy fails
-                $this->handler->copyToArchive($row['storage'], $row['path'], $id);
-                $mark('archived');
-            }
+            if (!$touchable) {
+                // '' = nothing was stored; otherwise the original is unidentified: leaving it is the safe error
+                if ('' !== $expected) {
+                    $this->logger?->warning('File left in the storage: its identity was not recorded.', ['storage' => $row['storage'], 'path' => $row['path']]);
+                }
+            } else {
+                try {
+                    if (self::ARCHIVE === $row['operation'] && 1 !== (int) $row['archived']) {
+                        // throws (the source stays, the row is retried) when the copy fails
+                        $this->handler->copyToArchive($row['storage'], $row['path'], $id, $expected);
+                        $mark('archived');
+                    }
 
-            if ($owned()) {
-                // pre/post remove events are dispatched only while the originating entity is still in memory
-                if (self::REMOVE === $row['operation'] && null !== ($entity = $this->entities[$id] ?? null)) {
-                    $this->handler->remove($entity, $row['storage'], $row['path'], static function () use ($mark): void {
-                        $mark('removed');
-                    });
-                } else {
-                    $this->handler->discard($row['storage'], $row['path']);
+                    // pre/post remove events are dispatched only while the originating entity is still in memory
+                    if (self::REMOVE === $row['operation'] && null !== ($entity = $this->entities[$id] ?? null)) {
+                        $this->handler->remove($entity, $row['storage'], $row['path'], static function () use ($mark): void {
+                            $mark('removed');
+                        }, $expected);
+                    } else {
+                        $this->handler->discard($row['storage'], $row['path'], $expected);
+                    }
+                } catch (OwnershipLostException $e) {
+                    $this->logger?->warning('File left in the storage: another object took over its name.', ['storage' => $row['storage'], 'path' => $row['path'], 'exception' => $e]);
                 }
             }
             $mark('removed');
         }
 
         if (1 !== (int) $row['invalidated']) {
-            $this->handler->invalidate($id, $row['storage'], $row['path'], $row['uri'], '' === $version ? null : $version);
+            $this->handler->invalidate($id, $row['storage'], $row['path'], $row['uri'], null === $expected || !$touchable ? null : $expected);
             $mark('invalidated');
         }
     }

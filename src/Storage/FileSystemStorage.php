@@ -11,6 +11,7 @@ declare(strict_types=1);
 
 namespace ChamberOrchestra\FileBundle\Storage;
 
+use ChamberOrchestra\FileBundle\Exception\OwnershipLostException;
 use ChamberOrchestra\FileBundle\Exception\RuntimeException;
 use ChamberOrchestra\FileBundle\NamingStrategy\NamingStrategyInterface;
 use Symfony\Component\HttpFoundation\File\File;
@@ -82,10 +83,106 @@ readonly class FileSystemStorage implements StorageInterface, VersionAwareStorag
     public function version(string $resolvedPath): string
     {
         \clearstatcache(true, $resolvedPath);
-        // shortcut: inode+size+mtime(second), a new file with all three equal is not told apart; upgrade to a content hash if that matters
-        $stat = @\lstat($resolvedPath);
+        $stat = @\stat($resolvedPath);
+        if (false === $stat) {
+            return '';
+        }
+        $hash = @\hash_file('xxh128', $resolvedPath);
+        if (false === $hash) {
+            throw new RuntimeException(\sprintf('Cannot read the file "%s" to identify it.', $resolvedPath));
+        }
 
-        return false === $stat ? '' : \sprintf('%d-%d-%d', $stat['ino'], $stat['size'], $stat['mtime']);
+        return self::identity($stat['ino'], $stat['size'], $hash);
+    }
+
+    /**
+     * Ownership protocol of the file system: a name is only ever created exclusively (see upload()) and a stored file
+     * is never rewritten in place, so a name changes hands only by unlink + create. The removal first claims the file
+     * by an atomic rename to a private name: from then on nobody else can reach that very file, its identity is
+     * checked on the claimed file, and it is unlinked only if it is the expected one; otherwise it is put back
+     * without overwriting anything. A writer that bypasses the bundle (rewrites in place, renames over a name) is
+     * outside this protocol; the content hash in the identity at least detects the former.
+     */
+    public function removeIfVersion(string $resolvedPath, string $version): bool
+    {
+        $claim = $resolvedPath.'.'.\bin2hex(\random_bytes(6)).'.removing';
+        if (!@\rename($resolvedPath, $claim)) {
+            if (!\file_exists($resolvedPath) && !\is_link($resolvedPath)) {
+                return false;
+            }
+
+            throw new RuntimeException(\sprintf('Cannot claim the file "%s" for removal.', $resolvedPath));
+        }
+
+        try {
+            $owned = $this->version($claim) === $version;
+        } catch (\Throwable $e) {
+            @\rename($claim, $resolvedPath);
+
+            throw $e;
+        }
+
+        if ($owned) {
+            if (!@\unlink($claim)) {
+                @\link($claim, $resolvedPath) && @\unlink($claim);
+
+                throw new RuntimeException(\sprintf('Cannot remove the file "%s".', $resolvedPath));
+            }
+
+            return true;
+        }
+
+        // link() never overwrites: if a newer file already took the name, the claimed one is kept under its claim name
+        if (!@\link($claim, $resolvedPath)) {
+            throw new OwnershipLostException(\sprintf('Another file took over "%s" and the file that replaced it was set aside as "%s".', $resolvedPath, $claim));
+        }
+        @\unlink($claim);
+
+        throw new OwnershipLostException(\sprintf('The file "%s" is not the one the operation was recorded for.', $resolvedPath));
+    }
+
+    public function downloadIfVersion(string $relativePath, string $targetPath, string $version): void
+    {
+        $sourcePath = $this->resolvePath($relativePath);
+        $in = @\fopen($sourcePath, 'rb');
+        if (false === $in) {
+            throw \file_exists($sourcePath) ? new RuntimeException(\sprintf('Cannot open "%s".', $sourcePath)) : new OwnershipLostException(\sprintf('"%s" does not exist.', $sourcePath));
+        }
+
+        // the identity is taken from the handle that is read, not from the name: the copy is of that very file
+        $out = @\fopen($targetPath, 'wb');
+        if (false === $out) {
+            \fclose($in);
+
+            throw new RuntimeException(\sprintf('Cannot write "%s".', $targetPath));
+        }
+
+        $stat = \fstat($in);
+        $hash = \hash_init('xxh128');
+        while (!\feof($in)) {
+            $chunk = \fread($in, 1 << 20);
+            if (false === $chunk || (\strlen($chunk) > 0 && \strlen($chunk) !== \fwrite($out, $chunk))) {
+                \fclose($in);
+                \fclose($out);
+                @\unlink($targetPath);
+
+                throw new RuntimeException(\sprintf('Failed to copy file from "%s" to "%s".', $sourcePath, $targetPath));
+            }
+            \hash_update($hash, $chunk);
+        }
+        \fclose($in);
+        \fclose($out);
+
+        if (false === $stat || self::identity($stat['ino'], $stat['size'], \hash_final($hash)) !== $version) {
+            @\unlink($targetPath);
+
+            throw new OwnershipLostException(\sprintf('The file "%s" is not the one the operation was recorded for.', $sourcePath));
+        }
+    }
+
+    private static function identity(int $inode, int $size, string $hash): string
+    {
+        return \sprintf('%d-%d-%s', $inode, $size, $hash);
     }
 
     public function resolvePath(string $path): string

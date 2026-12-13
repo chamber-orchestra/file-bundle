@@ -13,6 +13,7 @@ namespace ChamberOrchestra\FileBundle\Storage;
 
 use Aws\S3\Exception\S3Exception;
 use Aws\S3\S3Client;
+use ChamberOrchestra\FileBundle\Exception\OwnershipLostException;
 use ChamberOrchestra\FileBundle\Exception\RuntimeException;
 use ChamberOrchestra\FileBundle\NamingStrategy\NamingStrategyInterface;
 use Symfony\Component\HttpFoundation\File\File;
@@ -124,6 +125,60 @@ readonly class S3Storage implements StorageInterface, VersionAwareStorageInterfa
         return \sprintf('%s|%s|%s', \trim($data['ETag'] ?? '', '"'), $data['VersionId'] ?? '', isset($data['LastModified']) ? $data['LastModified']->format('U') : '');
     }
 
+    /**
+     * A bucket with versioning deletes exactly the recorded version (a newer replacement is untouched); otherwise the
+     * delete is conditional on the ETag (If-Match), which S3 evaluates atomically with the delete.
+     */
+    public function removeIfVersion(string $resolvedPath, string $version): bool
+    {
+        [$etag, $versionId] = $this->parseVersion($version);
+        $params = ['Bucket' => $this->bucket, 'Key' => $resolvedPath] + ('' !== $versionId ? ['VersionId' => $versionId] : ['IfMatch' => '"'.$etag.'"']);
+
+        try {
+            $this->client->deleteObject($params);
+        } catch (S3Exception $e) {
+            if ('NoSuchKey' === $e->getAwsErrorCode()) {
+                return false;
+            }
+            if (412 === $e->getStatusCode() || 'PreconditionFailed' === $e->getAwsErrorCode()) {
+                throw new OwnershipLostException(\sprintf('The object "%s" is not the one the operation was recorded for.', $resolvedPath), 0, $e);
+            }
+
+            throw $e;
+        }
+
+        return true;
+    }
+
+    public function downloadIfVersion(string $relativePath, string $targetPath, string $version): void
+    {
+        [$etag, $versionId] = $this->parseVersion($version);
+
+        try {
+            $this->fetch($relativePath, $targetPath, ['IfMatch' => '"'.$etag.'"'] + ('' !== $versionId ? ['VersionId' => $versionId] : []));
+        } catch (RuntimeException $e) {
+            $previous = $e->getPrevious();
+            if ($previous instanceof S3Exception && (412 === $previous->getStatusCode() || \in_array($previous->getAwsErrorCode(), ['PreconditionFailed', 'NoSuchKey', 'NoSuchVersion'], true))) {
+                throw new OwnershipLostException($e->getMessage(), 0, $previous);
+            }
+
+            throw $e;
+        }
+    }
+
+    /**
+     * @return array{string, string} ETag, version id
+     */
+    private function parseVersion(string $version): array
+    {
+        [$etag, $versionId] = \explode('|', $version, 3) + ['', '', ''];
+        if ('' === $etag && '' === $versionId) {
+            throw new RuntimeException('The recorded version of the object carries neither an ETag nor a version id, a conditional operation is impossible.');
+        }
+
+        return [$etag, $versionId];
+    }
+
     public function resolvePath(string $path): string
     {
         if (\str_contains($path, '..')) {
@@ -168,6 +223,14 @@ readonly class S3Storage implements StorageInterface, VersionAwareStorageInterfa
 
     public function download(string $relativePath, string $targetPath): void
     {
+        $this->fetch($relativePath, $targetPath, []);
+    }
+
+    /**
+     * @param array{IfMatch?: string, VersionId?: string} $conditions
+     */
+    private function fetch(string $relativePath, string $targetPath, array $conditions): void
+    {
         $key = \ltrim($this->stripUriPrefix($relativePath), '/');
 
         try {
@@ -175,8 +238,10 @@ readonly class S3Storage implements StorageInterface, VersionAwareStorageInterfa
                 'Bucket' => $this->bucket,
                 'Key' => $key,
                 'SaveAs' => $targetPath,
-            ]);
+            ] + $conditions);
         } catch (S3Exception $e) {
+            @\unlink($targetPath);
+
             throw new RuntimeException(\sprintf('Failed to download file from S3 bucket "%s" with key "%s": %s', $this->bucket, $key, $e->getMessage()), 0, $e);
         }
     }

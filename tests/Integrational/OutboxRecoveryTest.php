@@ -13,6 +13,8 @@ namespace Tests\Integrational;
 
 use ChamberOrchestra\FileBundle\Command\OutboxProcessCommand;
 use ChamberOrchestra\FileBundle\Events\FileInvalidationEvent;
+use ChamberOrchestra\FileBundle\Events\PostRemoveEvent;
+use ChamberOrchestra\FileBundle\Events\PreRemoveEvent;
 use ChamberOrchestra\FileBundle\Outbox\Outbox;
 use ChamberOrchestra\FileBundle\Storage\StorageResolver;
 use Doctrine\DBAL\Connection;
@@ -315,7 +317,10 @@ class OutboxRecoveryTest extends KernelTestCase
             $outbox->enqueue($this->conn(), Outbox::REMOVE, 'default', new \stdClass(), \stdClass::class, '/f'.$i);
         }
         $this->conn()->commit();
-        $this->conn()->executeStatement('UPDATE chamber_file_outbox SET created_at = CAST(SUBSTRING(path FROM 3) AS INT)');
+        // portable SQL: the queue order follows the number in the path
+        foreach ($this->conn()->fetchAllKeyValue('SELECT id, path FROM chamber_file_outbox') as $id => $path) {
+            $this->conn()->executeStatement('UPDATE chamber_file_outbox SET created_at = ? WHERE id = ?', [(int) \substr((string) $path, 2), $id]);
+        }
 
         $this->storage->failRemove = 100; // the whole first batch fails
         $tester = new CommandTester(self::getContainer()->get(OutboxProcessCommand::class));
@@ -347,7 +352,7 @@ class OutboxRecoveryTest extends KernelTestCase
         $r1 = (string) $this->conn()->fetchOne('SELECT id FROM chamber_file_outbox WHERE path = ?', [$path1]);
         $this->conn()->executeStatement('UPDATE chamber_file_outbox SET created_at = 1 WHERE id = ?', [$r0]);
         $this->conn()->executeStatement('UPDATE chamber_file_outbox SET created_at = 2 WHERE id = ?', [$r1]);
-        $this->conn()->executeStatement('UPDATE chamber_file_outbox SET version = NULL, archived = 0, removed = 0, available_at = 0, locked_until = 0, attempts = 0');
+        $this->conn()->executeStatement('UPDATE chamber_file_outbox SET archived = 0, removed = 0, available_at = 0, locked_until = 0, attempts = 0');
 
         return [$r0, $r1, $path1];
     }
@@ -412,6 +417,123 @@ class OutboxRecoveryTest extends KernelTestCase
         self::assertSame([], $this->archived(), 'the newer object is not archived either');
         self::assertSame(0, $this->rows());
         self::assertCount(1, $this->invalidated);
+    }
+
+    private function replace(string $path, string $content): void
+    {
+        \unlink($path);
+        \file_put_contents($path, $content);
+    }
+
+    public function testFailedVersionLookupNeverLetsALaterReplacementBeTakenForTheOriginal(): void
+    {
+        \file_put_contents($this->uploadPath.'/f1', 'original');
+        $this->storage->failVersion = 1; // the HEAD/stat at enqueue fails: the original is unidentified
+        $this->conn()->beginTransaction();
+        $this->outbox()->enqueue($this->conn(), Outbox::ARCHIVE, 'default', new \stdClass(), \stdClass::class, '/f1');
+        $this->conn()->commit();
+        self::assertSame(Outbox::VERSION_UNKNOWN, $this->conn()->fetchOne('SELECT version FROM chamber_file_outbox'));
+
+        $this->replace($this->uploadPath.'/f1', 'a replacement that appeared later');
+        $this->outbox()->drainAll($this->conn(), \time() + 86400);
+
+        self::assertSame('a replacement that appeared later', \file_get_contents($this->uploadPath.'/f1'));
+        self::assertSame([], $this->archived(), 'the replacement is not archived');
+        self::assertSame(0, $this->rows());
+        self::assertCount(1, $this->invalidated);
+    }
+
+    public function testMissingObjectAtEnqueueIsRecordedAsNothingStored(): void
+    {
+        $this->conn()->beginTransaction();
+        $this->outbox()->enqueue($this->conn(), Outbox::REMOVE, 'default', new \stdClass(), \stdClass::class, '/nope');
+        $this->conn()->commit();
+        self::assertSame('', $this->conn()->fetchOne('SELECT version FROM chamber_file_outbox'));
+
+        \file_put_contents($this->uploadPath.'/nope', 'appeared later');
+        $this->outbox()->drain($this->conn(), \time() + 86400);
+
+        self::assertSame('appeared later', \file_get_contents($this->uploadPath.'/nope'));
+    }
+
+    public function testReplacementMadeByAPreRemoveListenerIsNotRemoved(): void
+    {
+        $e = $this->persistWithFile(UploadableOriginEntity::class, 'original', 'a.txt');
+        $path = $e->getFilePath();
+        $post = 0;
+        $dispatcher = self::getContainer()->get('event_dispatcher');
+        $dispatcher->addListener(PreRemoveEvent::class, function () use ($path): void {
+            $this->replace($this->uploadPath.$path, 'replaced between the check and the removal');
+        });
+        $dispatcher->addListener(PostRemoveEvent::class, static function () use (&$post): void {
+            ++$post;
+        });
+        $this->attach($e, 'other', 'b.txt');
+        $this->em->flush();
+
+        self::assertSame('replaced between the check and the removal', \file_get_contents($this->uploadPath.$path));
+        self::assertSame(0, $post, 'nothing was removed');
+        self::assertSame(0, $this->rows());
+        self::assertCount(1, $this->invalidated);
+    }
+
+    public function testReplacementBetweenTheCheckAndTheArchiveDownloadIsNeitherArchivedNorRemoved(): void
+    {
+        $e = $this->persistWithFile(UploadableArchiveEntity::class, 'original', 'doc.pdf');
+        $path = $e->getFilePath();
+        $this->storage->onDownload = function () use ($path): void {
+            $this->storage->onDownload = null;
+            $this->replace($this->uploadPath.$path, 'replacement during the download');
+        };
+        $this->attach($e, 'other', 'other.pdf');
+        $this->em->flush();
+
+        self::assertSame('replacement during the download', \file_get_contents($this->uploadPath.$path));
+        self::assertSame([], $this->archived());
+        self::assertSame([], \glob($this->archivePath.'/*/*/*.part') ?: []);
+        self::assertSame(0, $this->rows());
+    }
+
+    public function testCrashAfterTheRemovalBeforeItWasRecordedDoesNotRemoveALaterReplacement(): void
+    {
+        $e = $this->persistWithFile(UploadableOriginEntity::class, 'original', 'a.txt');
+        $path = $e->getFilePath();
+        $this->storage->failRemove = 1;
+        $this->attach($e, 'other', 'b.txt');
+        $this->em->flush();
+        self::assertSame(1, $this->rows());
+
+        // the removal went through but the process died before the row said so; a replacement took the name
+        \unlink($this->uploadPath.$path);
+        \file_put_contents($this->uploadPath.$path, 'replacement');
+        $this->boot();
+        self::assertSame(1, $this->outbox()->drain($this->conn(), \time() + 86400));
+
+        self::assertSame('replacement', \file_get_contents($this->uploadPath.$path));
+        self::assertSame(0, $this->rows());
+    }
+
+    public function testDuplicateDeliveryAndAnExpiredLeaseNeverRemoveAReplacement(): void
+    {
+        $e = $this->persistWithFile(UploadableArchiveEntity::class, 'original', 'doc.pdf');
+        $path = $e->getFilePath();
+        $this->storage->failDownload = 1;
+        $this->attach($e, 'other', 'other.pdf');
+        $this->em->flush();
+
+        // processor A copies, then its lease expires; B finishes the row; a replacement takes the name; A resumes
+        $later = \time() + 86400;
+        $this->storage->onDownload = function () use ($later, $path): void {
+            $this->storage->onDownload = null;
+            $this->outbox()->drain($this->conn(), $later + 1000);
+            \file_put_contents($this->uploadPath.$path, 'replacement');
+        };
+        $this->outbox()->drain($this->conn(), $later);
+
+        self::assertSame('replacement', \file_get_contents($this->uploadPath.$path));
+        self::assertSame(['original'], $this->archived());
+        self::assertSame(0, $this->rows());
+        self::assertSame(0, $this->outbox()->drain($this->conn(), $later + 5000), 'a duplicate delivery finds nothing');
     }
 
     public function testArchiveRowWhoseSourceIsMissingCompletesInsteadOfRetryingForever(): void

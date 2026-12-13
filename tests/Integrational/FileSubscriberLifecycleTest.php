@@ -12,6 +12,7 @@ declare(strict_types=1);
 namespace Tests\Integrational;
 
 use ChamberOrchestra\FileBundle\Events\PostRemoveEvent;
+use ChamberOrchestra\FileBundle\Events\PreRemoveEvent;
 use ChamberOrchestra\FileBundle\Model\File;
 use ChamberOrchestra\FileBundle\Outbox\Outbox;
 use ChamberOrchestra\FileBundle\Storage\StorageInterface;
@@ -148,6 +149,27 @@ class FileSubscriberLifecycleTest extends KernelTestCase
         $this->em->flush();
 
         self::assertFileDoesNotExist($filePath);
+    }
+
+    public function testDeleteDoesNotRemoveAFileThatReplacedTheOriginalInAPreRemoveListener(): void
+    {
+        $tmpFile = \tempnam(\sys_get_temp_dir(), 'upload');
+        \file_put_contents($tmpFile, 'content to delete');
+        $entity = new UploadableEntity();
+        $entity->setFile(new UploadedFile($tmpFile, 'delete-me.txt', 'text/plain', null, true));
+        $this->em->persist($entity);
+        $this->em->flush();
+        $filePath = $this->uploadPath.$entity->getFilePath();
+
+        self::getContainer()->get('event_dispatcher')->addListener(PreRemoveEvent::class, static function () use ($filePath): void {
+            \unlink($filePath);
+            \file_put_contents($filePath, 'someone else stored this under the name');
+        });
+        $this->em->remove($entity);
+        $this->em->flush();
+
+        self::assertSame('someone else stored this under the name', \file_get_contents($filePath));
+        self::assertSame(0, (int) $this->em->getConnection()->fetchOne('SELECT COUNT(*) FROM '.Outbox::TABLE));
     }
 
     public function testDeleteWithBehaviourKeepPreservesFile(): void
