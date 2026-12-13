@@ -830,3 +830,16 @@ MIT License. See [LICENSE](LICENSE) for details.
   copy and removal are skipped and the row completes with the invalidation.
 - Concurrent processors: the claim also requires `available_at <= now` and the claimed row is re-read, so a row that
   another processor handled meanwhile is not repeated from a stale snapshot.
+
+## Upgrade notes (8.2.3)
+
+- **S3:** the version id `null` of a bucket with suspended versioning is reused by every replacement, so it is no longer
+  treated as unique: the removal keeps the ETag precondition (`If-Match`) for it, like on an unversioned bucket.
+  A recorded identity with an empty ETag and the version id `null` is refused instead of deleted.
+- **File system:** `removeIfVersion()` is crash-safe now. The identity of the name is checked before anything is moved;
+  the file is then claimed under the one deterministic name `<path>.removing` (it was a random `*.removing` name), and
+  checked again on the claim. A process that dies in between leaves the file under its name or under the claim; the
+  next attempt finds the claim, unlinks it if it is the expected file, otherwise puts it back. Putting back is only
+  done by an exclusive hard link, never over a file that took the name: if that is impossible (name taken, or a file
+  system without hard links) the claim stays and `OwnershipLostException` names it. Claims left by earlier releases
+  (`<path>.<12 hex>.removing`) are not recognised: look for them after an incident and restore or delete them by hand.

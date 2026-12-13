@@ -97,25 +97,46 @@ readonly class FileSystemStorage implements StorageInterface, VersionAwareStorag
 
     /**
      * Ownership protocol of the file system: a name is only ever created exclusively (see upload()) and a stored file
-     * is never rewritten in place, so a name changes hands only by unlink + create. The removal first claims the file
-     * by an atomic rename to a private name: from then on nobody else can reach that very file, its identity is
-     * checked on the claimed file, and it is unlinked only if it is the expected one; otherwise it is put back
-     * without overwriting anything. A writer that bypasses the bundle (rewrites in place, renames over a name) is
-     * outside this protocol; the content hash in the identity at least detects the former.
+     * is never rewritten in place, so a name changes hands only by unlink + create.
+     *
+     * Crash-safe removal, one deterministic claim name per path ("<path>.removing"):
+     *  1. a claim that already exists is a removal that died half way: it is settled first (step 4);
+     *  2. the identity of the name is checked BEFORE anything is moved: a missing name is "gone" (false), a different
+     *     file is "ownership lost", so a file that is not ours is never even touched;
+     *  3. the file is claimed by an atomic rename to the claim name (a replacement may still slip in between 2 and 3);
+     *  4. the identity is checked on the claimed file: the expected one is unlinked (true), any other is put back by
+     *     an atomic exclusive hard link (never over a file that took the name) and "ownership lost" is raised. Where
+     *     the put-back is impossible (the name was taken, or no hard links) the claim is KEPT and its path is
+     *     reported in the exception.
+     * A death at any point leaves the file under its name or under the claim, never nowhere: the retry sees the claim
+     * and does step 4, so "missing" never hides a pending claim. Concurrent removals of one path are serialised by
+     * the outbox. A writer that bypasses the bundle (rewrites in place, renames over a name) is outside this protocol;
+     * the content hash in the identity at least detects the former.
      */
     public function removeIfVersion(string $resolvedPath, string $version): bool
     {
-        $claim = $resolvedPath.'.'.\bin2hex(\random_bytes(6)).'.removing';
-        if (!@\rename($resolvedPath, $claim)) {
-            if (!\file_exists($resolvedPath) && !\is_link($resolvedPath)) {
+        $claim = $resolvedPath.'.removing';
+
+        if (!\file_exists($claim) && !\is_link($claim)) {
+            $current = $this->version($resolvedPath);
+            if ('' === $current) {
                 return false;
             }
+            if ($current !== $version) {
+                throw new OwnershipLostException(\sprintf('The file "%s" is not the one the operation was recorded for.', $resolvedPath));
+            }
 
-            throw new RuntimeException(\sprintf('Cannot claim the file "%s" for removal.', $resolvedPath));
+            if (!@\rename($resolvedPath, $claim)) {
+                if (!\file_exists($resolvedPath) && !\is_link($resolvedPath)) {
+                    return false;
+                }
+
+                throw new RuntimeException(\sprintf('Cannot claim the file "%s" for removal.', $resolvedPath));
+            }
         }
 
         try {
-            $owned = $this->version($claim) === $version;
+            $owned = '' !== $version && $this->version($claim) === $version;
         } catch (\Throwable $e) {
             $this->restore($claim, $resolvedPath);
 
@@ -132,32 +153,41 @@ readonly class FileSystemStorage implements StorageInterface, VersionAwareStorag
             return true;
         }
 
-        // never overwrites: if a newer file already took the name, the claimed one is kept under its claim name
         if (!$this->restore($claim, $resolvedPath)) {
-            throw new OwnershipLostException(\sprintf('Another file took over "%s" and the file that replaced it was set aside as "%s".', $resolvedPath, $claim));
+            throw new OwnershipLostException(\sprintf('Another file took over "%s" (or hard links are unavailable) and the file that replaced it was set aside as "%s".', $resolvedPath, $claim));
         }
 
         throw new OwnershipLostException(\sprintf('The file "%s" is not the one the operation was recorded for.', $resolvedPath));
     }
 
     /**
-     * Puts a claimed file back under its name without overwriting a file that has taken the name meanwhile.
-     * A hard link does that atomically; a file system without hard links gets a rename when the name is free.
+     * Puts a claimed file back under its name, only ever by an exclusive link: a file that has taken the name meanwhile
+     * is never overwritten, and without hard links the claim simply stays.
      */
     private function restore(string $claim, string $path): bool
     {
-        if (@\link($claim, $path)) {
+        if ($this->exclusiveLink($claim, $path)) {
             @\unlink($claim);
 
             return true;
         }
 
-        // shortcut: check-then-rename has a window on file systems without hard links, upgrade to a link-capable file system
-        if (!\file_exists($path) && !\is_link($path) && @\rename($claim, $path)) {
+        // a death between the link and the unlink of an earlier attempt: the name already is this very file
+        $a = @\stat($claim);
+        $b = @\stat($path);
+        if (false !== $a && false !== $b && $a['ino'] === $b['ino'] && $a['dev'] === $b['dev']) {
+            @\unlink($claim);
+
             return true;
         }
 
         return false;
+    }
+
+    /** Atomic and exclusive (fails when $to exists); a seam for tests. */
+    protected function exclusiveLink(string $from, string $to): bool
+    {
+        return @\link($from, $to);
     }
 
     public function downloadIfVersion(string $relativePath, string $targetPath, string $version): void
