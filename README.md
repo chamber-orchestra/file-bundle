@@ -781,6 +781,23 @@ MIT License. See [LICENSE](LICENSE) for details.
 - `FileSubscriber` takes the `Outbox` as its second constructor argument and `Handler` an optional list of storages
   allowed to publish active content as its fourth.
 
+## Upgrade notes (ownership-checked removal)
+
+- **Storages that report a version must implement `removeIfVersion()` and `downloadIfVersion()`** (breaking for
+  custom `VersionAwareStorageInterface` implementations).
+- **Drain the outbox before upgrading.** The file identity on the file system is now `inode-size-xxh128` of the content
+  (it was `inode-size-mtime`). A row queued by an earlier release no longer matches its file and is closed as "ownership
+  lost" with a warning; the file stays. Rows with a `NULL` version are treated the same way: an unknown identity is
+  never removed. Run `bin/console chamber:file:outbox:process` until it is empty, then deploy.
+- The identity hashes the whole file, inside the flush transaction that queues the removal: for very large files
+  (video) expect that read to take time. An unreadable file gets an unknown identity and is kept.
+- `PreRemoveEvent` is dispatched before the ownership of the name is checked; `PostRemoveEvent` only after a removal
+  that really happened. A `PreRemoveEvent` listener must therefore not delete derived data irreversibly: when the name
+  turned out to belong to a newer file, the removal is skipped but the listener has already run.
+- On an S3-compatible storage without versioning the identity is the ETag, so a replacement with identical content is
+  indistinguishable; with versioning the removal deletes that exact version (not a delete marker). The storage must
+  support conditional `DeleteObject` (`If-Match`).
+
 ## Upgrade notes (outbox stages)
 
 - **Database: new columns of `chamber_file_outbox` (required).** The outbox reads and writes `uri`, `version`,

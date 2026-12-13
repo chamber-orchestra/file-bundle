@@ -117,14 +117,14 @@ readonly class FileSystemStorage implements StorageInterface, VersionAwareStorag
         try {
             $owned = $this->version($claim) === $version;
         } catch (\Throwable $e) {
-            @\rename($claim, $resolvedPath);
+            $this->restore($claim, $resolvedPath);
 
             throw $e;
         }
 
         if ($owned) {
             if (!@\unlink($claim)) {
-                @\link($claim, $resolvedPath) && @\unlink($claim);
+                $this->restore($claim, $resolvedPath);
 
                 throw new RuntimeException(\sprintf('Cannot remove the file "%s".', $resolvedPath));
             }
@@ -132,13 +132,32 @@ readonly class FileSystemStorage implements StorageInterface, VersionAwareStorag
             return true;
         }
 
-        // link() never overwrites: if a newer file already took the name, the claimed one is kept under its claim name
-        if (!@\link($claim, $resolvedPath)) {
+        // never overwrites: if a newer file already took the name, the claimed one is kept under its claim name
+        if (!$this->restore($claim, $resolvedPath)) {
             throw new OwnershipLostException(\sprintf('Another file took over "%s" and the file that replaced it was set aside as "%s".', $resolvedPath, $claim));
         }
-        @\unlink($claim);
 
         throw new OwnershipLostException(\sprintf('The file "%s" is not the one the operation was recorded for.', $resolvedPath));
+    }
+
+    /**
+     * Puts a claimed file back under its name without overwriting a file that has taken the name meanwhile.
+     * A hard link does that atomically; a file system without hard links gets a rename when the name is free.
+     */
+    private function restore(string $claim, string $path): bool
+    {
+        if (@\link($claim, $path)) {
+            @\unlink($claim);
+
+            return true;
+        }
+
+        // shortcut: check-then-rename has a window on file systems without hard links, upgrade to a link-capable file system
+        if (!\file_exists($path) && !\is_link($path) && @\rename($claim, $path)) {
+            return true;
+        }
+
+        return false;
     }
 
     public function downloadIfVersion(string $relativePath, string $targetPath, string $version): void
