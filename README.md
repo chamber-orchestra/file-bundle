@@ -437,6 +437,39 @@ still in memory (the process that flushed it); use `FileInvalidationEvent` for a
 removal. `bin/console chamber:file:outbox:process` drains batch after batch until no row is due (not only the first
 100).
 
+#### Worker-only mode (opt-in)
+
+```yaml
+chamber_orchestra_file:
+    outbox_worker_only: true   # default: false (the behaviour described above, unchanged)
+```
+
+With `outbox_worker_only: true` a flush only writes the outbox row inside its transaction (an outer transaction
+included: a rollback leaves no row and no cleanup). Neither the post-flush drain, nor `kernel.terminate`, nor
+`console.terminate` processes anything in the originating process (`OutboxDrainSubscriber` is not registered), so a
+request or job never waits for the storage removal/archive. The removal, the archive copy and the invalidation are
+done only by `bin/console chamber:file:outbox:process [--connection=name]`, which you must run continuously (cron every
+minute, a systemd timer or a supervisor loop); until it runs, replaced/deleted files stay in the storage and derived
+data (image variants, CDN) stays valid. Recovery, retries with backoff, the identity (`version`) check and the stages
+`archived` / `removed` / `invalidated` are the same code as in the inline mode. This only moves the cleanup off the
+request path; the cleanup itself costs the same, and its latency becomes the age of the row in the queue plus the
+processing time (monitor `SELECT min(created_at) FROM chamber_file_outbox`).
+
+The mode keeps no state in the originating process: the `Outbox` holds no entity, row id or connection, so a
+long-lived process (a messenger worker, a RoadRunner/FrankenPHP worker) does not accumulate entities of rows it wrote.
+
+What the worker-only contract delivers:
+
+| | inline (default) | worker-only |
+| --- | --- | --- |
+| `FileInvalidationEvent` (durable, at-least-once) | yes | yes, from the command |
+| `PreRemoveEvent` / `PostRemoveEvent` | yes, while the entity is in memory | never: the command has no original entity |
+| removal / archive of the file | after the commit, in the flushing process | only by the command |
+
+Applications that listen to `PreRemoveEvent`/`PostRemoveEvent` must either stay in inline mode or move the logic to
+`FileInvalidationEvent` (it carries the operation id, storage, relative and resolved path, URI and version, no entity).
+Switching the mode needs no schema change; rows written in one mode are processed by the command of the other.
+
 Not covered: a file uploaded for a transaction that is later rolled back stays in the storage as an orphan.
 
 ## Naming Strategies

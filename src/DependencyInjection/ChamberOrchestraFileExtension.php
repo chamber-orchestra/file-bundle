@@ -12,8 +12,10 @@ declare(strict_types=1);
 namespace ChamberOrchestra\FileBundle\DependencyInjection;
 
 use Aws\S3\S3Client;
+use ChamberOrchestra\FileBundle\EventSubscriber\OutboxDrainSubscriber;
 use ChamberOrchestra\FileBundle\Form\Type\FileType;
 use ChamberOrchestra\FileBundle\Handler\Handler;
+use ChamberOrchestra\FileBundle\Outbox\Outbox;
 use ChamberOrchestra\FileBundle\Serializer\Normalizer\FileNormalizer;
 use ChamberOrchestra\FileBundle\Storage\FileSystemStorage;
 use ChamberOrchestra\FileBundle\Storage\S3RedirectGuard;
@@ -87,6 +89,11 @@ final class ChamberOrchestraFileExtension extends ConfigurableExtension
         $container->getDefinition(Handler::class)
             ->setArgument('$archivePath', $archivePath)
             ->setArgument('$activeContentStorages', \array_values(\array_unique($activeContentStorages)));
+
+        if ($configs['outbox_worker_only'] ?? false) {
+            $container->getDefinition(Outbox::class)->setArgument('$workerOnly', true);
+            $container->removeDefinition(OutboxDrainSubscriber::class);
+        }
 
         if ($container->hasDefinition(FileNormalizer::class)) {
             $container->getDefinition(FileNormalizer::class)

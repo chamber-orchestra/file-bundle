@@ -11,6 +11,7 @@ declare(strict_types=1);
 
 namespace Tests\Integrational;
 
+use ChamberOrchestra\FileBundle\Command\OutboxProcessCommand;
 use ChamberOrchestra\FileBundle\Events\PostRemoveEvent;
 use ChamberOrchestra\FileBundle\Events\PreRemoveEvent;
 use ChamberOrchestra\FileBundle\Model\File;
@@ -21,6 +22,7 @@ use Doctrine\ORM\EntityManagerInterface;
 use Doctrine\ORM\Events;
 use Doctrine\ORM\Tools\SchemaTool;
 use Symfony\Bundle\FrameworkBundle\Test\KernelTestCase;
+use Symfony\Component\Console\Tester\CommandTester;
 use Symfony\Component\HttpFoundation\File\UploadedFile;
 use Tests\Fixtures\Entity\NonUploadableEntity;
 use Tests\Fixtures\Entity\UploadableEntity;
@@ -32,9 +34,12 @@ class FileSubscriberLifecycleTest extends KernelTestCase
     private EntityManagerInterface $em;
     private string $uploadPath;
 
+    /** @var class-string<TestKernel> */
+    private static string $kernelClass = TestKernel::class;
+
     protected static function getKernelClass(): string
     {
-        return TestKernel::class;
+        return self::$kernelClass;
     }
 
     protected function setUp(): void
@@ -58,6 +63,8 @@ class FileSubscriberLifecycleTest extends KernelTestCase
     protected function tearDown(): void
     {
         parent::tearDown();
+        self::$kernelClass = TestKernel::class;
+        static::$class = null;
         $this->removeDirectory($this->uploadPath);
     }
 
@@ -255,6 +262,33 @@ class FileSubscriberLifecycleTest extends KernelTestCase
         $this->em->persist($other);
         $this->em->flush();
         self::assertFileExists($oldFullPath);
+    }
+
+    public function testWorkerOnlyModeKeepsTheOldFileUntilTheCommandRuns(): void
+    {
+        $entity = $this->persistWithFile('original');
+        $oldFullPath = $this->uploadPath.$entity->getFilePath();
+
+        self::$kernelClass = WorkerOnlyKernel::class;
+        static::$class = null;
+        self::ensureKernelShutdown();
+        self::bootKernel();
+        $this->em = self::getContainer()->get('doctrine.orm.entity_manager');
+        $entity = $this->em->find(UploadableEntity::class, $entity->getId());
+
+        $this->replaceFile($entity, 'new');
+        $this->em->flush();
+
+        self::assertFileExists($oldFullPath);
+        self::assertFileExists($this->uploadPath.$entity->getFilePath());
+        self::assertSame(1, $this->outboxRows());
+
+        $tester = new CommandTester(self::getContainer()->get(OutboxProcessCommand::class));
+        $tester->execute([]);
+
+        self::assertStringContainsString('Processed 1', $tester->getDisplay());
+        self::assertFileDoesNotExist($oldFullPath);
+        self::assertSame(0, $this->outboxRows());
     }
 
     public function testCommitOfOuterTransactionAllowsCleanup(): void

@@ -43,6 +43,15 @@ class ConfigurationTest extends TestCase
         self::assertNull($config['storages']['default']['uri_prefix']);
     }
 
+    public function testOutboxWorkerOnlyDefaultsToFalse(): void
+    {
+        $processor = new Processor();
+        $storages = ['storages' => ['default' => ['driver' => 'file_system']]];
+
+        self::assertFalse($processor->processConfiguration(new Configuration(), [$storages])['outbox_worker_only']);
+        self::assertTrue($processor->processConfiguration(new Configuration(), [$storages + ['outbox_worker_only' => true]])['outbox_worker_only']);
+    }
+
     public function testInvalidStorageDriverThrows(): void
     {
         $this->expectException(InvalidConfigurationException::class);

@@ -53,6 +53,8 @@ final class Outbox implements ResetInterface
         private readonly ?LoggerInterface $logger = null,
         /** wall-clock budget of one request-path drain; a seam for tests, the default is the production value */
         private readonly float $requestMaxSeconds = self::REQUEST_MAX_SECONDS,
+        // opt-in: rows are only written; nothing is drained or remembered in this process, the command does the cleanup
+        private readonly bool $workerOnly = false,
     ) {
     }
 
@@ -132,6 +134,10 @@ final class Outbox implements ResetInterface
             'created_at' => \time(),
         ]);
 
+        if ($this->workerOnly) {
+            return; // keeps nothing: a long-lived process never accumulates entities, ids or connections
+        }
+
         $this->entities[$id] = $entity;
         $this->written[$key = \spl_object_id($connection)] = $connection;
         $this->ids[$key][] = $id;
@@ -143,6 +149,10 @@ final class Outbox implements ResetInterface
      */
     public function drainWritten(): void
     {
+        if ($this->workerOnly) {
+            return;
+        }
+
         foreach ($this->written as $key => $connection) {
             if ($connection->getTransactionNestingLevel() > 0) {
                 continue;

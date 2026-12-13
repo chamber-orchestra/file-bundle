@@ -13,7 +13,9 @@ namespace Tests\Unit\DependencyInjection;
 
 use Aws\S3\S3Client;
 use ChamberOrchestra\FileBundle\DependencyInjection\ChamberOrchestraFileExtension;
+use ChamberOrchestra\FileBundle\EventSubscriber\OutboxDrainSubscriber;
 use ChamberOrchestra\FileBundle\Handler\Handler;
+use ChamberOrchestra\FileBundle\Outbox\Outbox;
 use ChamberOrchestra\FileBundle\Storage\FileSystemStorage;
 use ChamberOrchestra\FileBundle\Storage\S3RedirectGuard;
 use ChamberOrchestra\FileBundle\Storage\S3Storage;
@@ -99,6 +101,20 @@ class ChamberOrchestraFileExtensionTest extends TestCase
         ], 'default_storage' => 'private']);
 
         self::assertSame(['private', 'default'], $container->getDefinition(Handler::class)->getArgument('$activeContentStorages'));
+    }
+
+    public function testOutboxIsInlineByDefault(): void
+    {
+        self::assertArrayNotHasKey('$workerOnly', $this->container->getDefinition(Outbox::class)->getArguments());
+        self::assertTrue($this->container->hasDefinition(OutboxDrainSubscriber::class));
+    }
+
+    public function testWorkerOnlyOutboxIsOptIn(): void
+    {
+        $container = self::load(['outbox_worker_only' => true, 'storages' => ['default' => ['driver' => 'file_system', 'path' => '/p']]]);
+
+        self::assertTrue($container->getDefinition(Outbox::class)->getArgument('$workerOnly'));
+        self::assertFalse($container->hasDefinition(OutboxDrainSubscriber::class));
     }
 
     public function testS3ClientArgumentsWithoutKeysEqual814(): void

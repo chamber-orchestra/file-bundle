@@ -16,6 +16,7 @@ use ChamberOrchestra\FileBundle\Events\FileInvalidationEvent;
 use ChamberOrchestra\FileBundle\Events\PostRemoveEvent;
 use ChamberOrchestra\FileBundle\Events\PreRemoveEvent;
 use ChamberOrchestra\FileBundle\Handler\Handler;
+use ChamberOrchestra\FileBundle\EventSubscriber\OutboxDrainSubscriber;
 use ChamberOrchestra\FileBundle\Outbox\Outbox;
 use ChamberOrchestra\FileBundle\Storage\StorageResolver;
 use Doctrine\DBAL\Connection;
@@ -42,9 +43,12 @@ class OutboxRecoveryTest extends KernelTestCase
     private array $invalidated = [];
     private int $invalidationFailures = 0;
 
+    /** @var class-string<TestKernel> */
+    private static string $kernelClass = TestKernel::class;
+
     protected static function getKernelClass(): string
     {
-        return TestKernel::class;
+        return self::$kernelClass;
     }
 
     protected function setUp(): void
@@ -65,6 +69,8 @@ class OutboxRecoveryTest extends KernelTestCase
     protected function tearDown(): void
     {
         parent::tearDown();
+        self::$kernelClass = TestKernel::class;
+        static::$class = null;
         $this->removeDirectory($this->uploadPath);
         $this->removeDirectory($this->archivePath);
     }
@@ -91,6 +97,22 @@ class OutboxRecoveryTest extends KernelTestCase
             }
             $this->invalidated[] = $event;
         });
+    }
+
+    /** a new process of the opt-in worker-only mode */
+    private function bootWorkerOnly(): void
+    {
+        self::$kernelClass = WorkerOnlyKernel::class;
+        static::$class = null; // KernelTestCase caches the kernel class
+        $this->boot();
+    }
+
+    private function runWorker(): string
+    {
+        $tester = new CommandTester(self::getContainer()->get(OutboxProcessCommand::class));
+        $tester->execute([]);
+
+        return $tester->getDisplay();
     }
 
     private function outbox(): Outbox
@@ -595,6 +617,160 @@ class OutboxRecoveryTest extends KernelTestCase
         self::assertSame(120, $outbox->drainAll($this->conn(), null, 120));
         self::assertSame(30, $this->rows());
         self::assertSame(30, $outbox->drainAll($this->conn()));
+    }
+
+    public function testWorkerOnlyModeLeavesTheCleanupToTheCommand(): void
+    {
+        $this->bootWorkerOnly();
+        $dispatcher = self::getContainer()->get('event_dispatcher');
+        $e = $this->persistWithFile(UploadableOriginEntity::class, 'x', 'a.txt');
+        $path = $e->getFilePath();
+        $this->attach($e, 'y', 'b.txt');
+        $this->em->flush(); // the row is committed; nothing is drained
+
+        // no listener of this process may start a drain
+        foreach (['kernel.terminate', 'console.terminate'] as $name) {
+            foreach ($dispatcher->getListeners($name) as $listener) {
+                self::assertNotInstanceOf(OutboxDrainSubscriber::class, \is_array($listener) ? $listener[0] : null);
+            }
+        }
+        $this->outbox()->drainWritten();
+
+        self::assertSame(1, $this->rows());
+        self::assertFileExists($this->uploadPath.$path);
+        self::assertSame(0, $this->storage->removes);
+        self::assertSame([], $this->invalidated);
+
+        $this->bootWorkerOnly(); // the worker process
+        self::assertStringContainsString('Processed 1', $this->runWorker());
+
+        self::assertFileDoesNotExist($this->uploadPath.$path);
+        self::assertSame(0, $this->rows());
+        self::assertCount(1, $this->invalidated, 'the durable invalidation is delivered by the worker');
+        self::assertSame($path, $this->invalidated[0]->relativePath);
+    }
+
+    public function testWorkerOnlyOuterTransactionRollbackLeavesNoRowAndNoCleanup(): void
+    {
+        $this->bootWorkerOnly();
+        $e = $this->persistWithFile(UploadableOriginEntity::class, 'x', 'a.txt');
+        $path = $e->getFilePath();
+
+        $this->em->beginTransaction();
+        $this->attach($e, 'y', 'b.txt');
+        $this->em->flush();
+        self::assertSame(1, $this->rows());
+        $this->em->rollback();
+
+        self::assertSame(0, $this->rows());
+        self::assertStringContainsString('Processed 0', $this->runWorker());
+        self::assertFileExists($this->uploadPath.$path);
+        self::assertSame([], $this->invalidated);
+    }
+
+    public function testWorkerOnlyOuterTransactionCommitIsCleanedOnlyByTheCommand(): void
+    {
+        $this->bootWorkerOnly();
+        $e = $this->persistWithFile(UploadableOriginEntity::class, 'x', 'a.txt');
+        $path = $e->getFilePath();
+
+        $this->em->beginTransaction();
+        $this->attach($e, 'y', 'b.txt');
+        $this->em->flush();
+        $this->em->commit();
+        $this->outbox()->drainWritten();
+
+        self::assertSame(1, $this->rows());
+        self::assertFileExists($this->uploadPath.$path);
+        self::assertStringContainsString('Processed 1', $this->runWorker());
+        self::assertFileDoesNotExist($this->uploadPath.$path);
+    }
+
+    public function testWorkerOnlyArchiveAndDeleteAreDoneByTheCommandWithoutRemoveEvents(): void
+    {
+        $this->bootWorkerOnly();
+        $events = 0;
+        $dispatcher = self::getContainer()->get('event_dispatcher');
+        $dispatcher->addListener(PreRemoveEvent::class, static function () use (&$events): void {
+            ++$events;
+        });
+        $dispatcher->addListener(PostRemoveEvent::class, static function () use (&$events): void {
+            ++$events;
+        });
+        $e = $this->persistWithFile(UploadableArchiveEntity::class, 'payload', 'doc.pdf');
+        $path = $e->getFilePath();
+        $this->em->remove($e);
+        $this->em->flush();
+
+        self::assertFileExists($this->uploadPath.$path);
+        self::assertSame([], $this->archived());
+        $this->runWorker();
+
+        self::assertFileDoesNotExist($this->uploadPath.$path);
+        self::assertSame(['payload'], $this->archived());
+        self::assertCount(1, $this->invalidated);
+        self::assertSame(0, $events, 'Pre/PostRemoveEvent need the original entity: not dispatched by the worker');
+    }
+
+    public function testInlineModeStillDispatchesRemoveEventsAndCleansAtFlush(): void
+    {
+        $events = 0;
+        $dispatcher = self::getContainer()->get('event_dispatcher');
+        $listeners = \array_map(static fn (mixed $l): mixed => \is_array($l) ? $l[0] : null, $dispatcher->getListeners('kernel.terminate'));
+        self::assertNotEmpty(\array_filter($listeners, static fn (mixed $l): bool => $l instanceof OutboxDrainSubscriber));
+        $dispatcher->addListener(PreRemoveEvent::class, static function () use (&$events): void {
+            ++$events;
+        });
+        $dispatcher->addListener(PostRemoveEvent::class, static function () use (&$events): void {
+            ++$events;
+        });
+        $e = $this->persistWithFile(UploadableOriginEntity::class, 'x', 'a.txt');
+        $path = $e->getFilePath();
+        $this->em->remove($e);
+        $this->em->flush();
+
+        self::assertFileDoesNotExist($this->uploadPath.$path);
+        self::assertSame(0, $this->rows());
+        self::assertSame(2, $events);
+        self::assertCount(1, $this->invalidated);
+    }
+
+    public function testWorkerOnlyFailedCleanupIsRetriedByTheCommand(): void
+    {
+        $this->bootWorkerOnly();
+        $e = $this->persistWithFile(UploadableOriginEntity::class, 'x', 'a.txt');
+        $path = $e->getFilePath();
+        $this->attach($e, 'y', 'b.txt');
+        $this->em->flush();
+
+        $this->storage->failRemove = 1;
+        self::assertStringContainsString('Processed 0', $this->runWorker());
+        self::assertSame(1, $this->rows());
+        self::assertSame(1, (int) $this->conn()->fetchOne('SELECT attempts FROM chamber_file_outbox'));
+        self::assertFileExists($this->uploadPath.$path);
+
+        self::assertSame(1, $this->outbox()->drainAll($this->conn(), \time() + 86400)); // backoff over
+        self::assertFileDoesNotExist($this->uploadPath.$path);
+        self::assertSame(0, $this->rows());
+        self::assertCount(1, $this->invalidated);
+    }
+
+    public function testWorkerOnlyOutboxKeepsNoEntityReference(): void
+    {
+        $this->bootWorkerOnly();
+        $e = $this->persistWithFile(UploadableOriginEntity::class, 'x', 'a.txt');
+        $this->attach($e, 'y', 'b.txt');
+        $this->em->flush();
+        $ref = \WeakReference::create($e);
+        unset($e);
+        $this->em->clear();
+        \gc_collect_cycles();
+
+        self::assertNull($ref->get(), 'the outbox of a worker-only process keeps no entity');
+        $outbox = new \ReflectionObject($this->outbox());
+        foreach (['entities', 'written', 'ids'] as $property) {
+            self::assertSame([], $outbox->getProperty($property)->getValue($this->outbox()), $property);
+        }
     }
 
     private function removeDirectory(string $dir): void

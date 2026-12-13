@@ -28,6 +28,10 @@ final class FlakyStorage implements StorageInterface, VersionAwareStorageInterfa
     public int $removes = 0;
     /** @var (callable(): void)|null runs inside download(), after the counter was bumped */
     public $onDownload;
+    /** controlled storage latency of a removal, microseconds (benchmark) */
+    public int $removeDelayUs = 0;
+    /** @var (callable(string): void)|null called with the path when a removal starts (benchmark) */
+    public $onRemove;
 
     public function __construct(private readonly StorageInterface $inner)
     {
@@ -41,12 +45,23 @@ final class FlakyStorage implements StorageInterface, VersionAwareStorageInterfa
     public function remove(string $resolvedPath): bool
     {
         ++$this->removes;
+        $this->delayRemove($resolvedPath);
         if ($this->failRemove > 0) {
             --$this->failRemove;
             throw new \RuntimeException('storage down');
         }
 
         return $this->inner->remove($resolvedPath);
+    }
+
+    private function delayRemove(string $resolvedPath): void
+    {
+        if (null !== $this->onRemove) {
+            ($this->onRemove)($resolvedPath);
+        }
+        if ($this->removeDelayUs > 0) {
+            \usleep($this->removeDelayUs);
+        }
     }
 
     public function resolvePath(string $path): string
@@ -97,6 +112,7 @@ final class FlakyStorage implements StorageInterface, VersionAwareStorageInterfa
     {
         \assert($this->inner instanceof VersionAwareStorageInterface);
         ++$this->removes;
+        $this->delayRemove($resolvedPath);
         if ($this->failRemove > 0) {
             --$this->failRemove;
             throw new \RuntimeException('storage down');
