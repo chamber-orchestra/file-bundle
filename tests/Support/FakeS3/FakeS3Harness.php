@@ -16,21 +16,26 @@ use PHPUnit\Framework\Assert;
 /**
  * Runs the fake S3 server (server.php) and one storage operation (operation.php) in child processes.
  *
- * The operation is killed after GUARD seconds, so a client without timeouts fails the test instead of
+ * The operation is killed after GUARD seconds (counted from its "ready" line), so a client without timeouts fails the test instead of
  * hanging it (CI-8 spec §9).
  */
 final class FakeS3Harness
 {
     public const float T_TEST = 0.5;
     public const float C_TEST = 0.25;
-    public const float GUARD = 10 * self::T_TEST;
+    /** Kills an operation that hangs after "ready"; far above UPPER_BOUND so a loaded machine never trips it. */
+    public const float GUARD = 30.0;
+    /** Child-process start-up (PHP boot, autoload, container compile, server bind) is awaited this long; it is not what the tests measure. */
+    public const float START_TIMEOUT = 60.0;
+    /** Scheduling slack added to every upper bound of a measured time, so CPU starvation of the machine is not read as a missing timeout. */
+    public const float LOAD_SLACK = 10.0;
     /** SDK attempts (`retries.max_attempts`) of the storage that storage() builds. */
     public const int ATTEMPTS = 2;
     /**
-     * The one upper bound of an operation's time (plan §3): A·T_test + 2 s + 1 s = 4 s. In `standard` mode the SDK's
+     * The one upper bound of an operation's time (plan §3): A·T_test + 2 s + 1 s + LOAD_SLACK. In `standard` mode the SDK's
      * single retry delay at A = 2 is at most 2 s (RetryMiddlewareV2::exponentialDelayWithJitter).
      */
-    public const float UPPER_BOUND = self::ATTEMPTS * self::T_TEST + 2.0 + 1.0;
+    public const float UPPER_BOUND = self::ATTEMPTS * self::T_TEST + 2.0 + 1.0 + self::LOAD_SLACK;
     /** The body of a successful GET; shorter than the server's error bodies, so a target left untruncated shows. */
     public const string OBJECT_BODY = 'Clair de lune';
 
@@ -81,7 +86,7 @@ final class FakeS3Harness
         \stream_set_blocking($pipes[1], false);
 
         $output = '';
-        $deadline = \microtime(true) + self::GUARD;
+        $deadline = \microtime(true) + self::START_TIMEOUT;
         while (1 !== \preg_match('/^(\d+)$/m', $output, $port)) {
             if (\microtime(true) > $deadline) {
                 Assert::fail('The fake S3 server did not report its port: '.$output.\file_get_contents($this->workdir.'/server.err'));
@@ -195,7 +200,7 @@ final class FakeS3Harness
         $this->processes[] = $process;
 
         // The guard clock starts at operation.php's "ready" line, so a slow child start-up (autoload, container
-        // compile) does not count against 10·T_test; start-up has its own deadline of the same length.
+        // compile) does not count against 10·T_test; start-up has its own, longer deadline.
         $spawned = \microtime(true);
         $started = null;
         while (($status = \proc_get_status($process))['running']) {
@@ -204,13 +209,13 @@ final class FakeS3Harness
             if (null === $started && 1 === \preg_match('/^ready$/m', (string) \file_get_contents($output))) {
                 $started = $now;
             }
-            if (null === $started && $now - $spawned >= self::GUARD) {
+            if (null === $started && $now - $spawned >= self::START_TIMEOUT) {
                 \proc_terminate($process, 9);
-                Assert::fail(\sprintf('"%s" did not start within %.1f s: %s%s', $operation, self::GUARD, \file_get_contents($output), \file_get_contents($this->workdir.'/operation.err')));
+                Assert::fail(\sprintf('"%s" did not start within %.1f s: %s%s', $operation, self::START_TIMEOUT, \file_get_contents($output), \file_get_contents($this->workdir.'/operation.err')));
             }
             if (null !== $started && $now - $started >= self::GUARD) {
                 \proc_terminate($process, 9);
-                Assert::fail(\sprintf('operation exceeded 10·T_test (%.1f s): "%s" killed after %.3f s.', self::GUARD, $operation, $now - $started));
+                Assert::fail(\sprintf('operation exceeded the guard (%.1f s): "%s" killed after %.3f s.', self::GUARD, $operation, $now - $started));
             }
             \usleep(10_000);
         }

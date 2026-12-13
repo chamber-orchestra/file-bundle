@@ -60,7 +60,7 @@ if ($spec['warmUp']) {
     $attempts = 0;
 }
 $exception = null;
-echo "ready\n"; // FakeS3Harness starts its 10·T_test guard here
+echo "ready\n"; // FakeS3Harness starts its hang guard here
 $started = \hrtime(true);
 try {
     if ('upload' === $spec['operation']) {

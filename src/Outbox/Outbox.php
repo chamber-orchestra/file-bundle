@@ -51,6 +51,8 @@ final class Outbox implements ResetInterface
     public function __construct(
         private readonly Handler $handler,
         private readonly ?LoggerInterface $logger = null,
+        /** wall-clock budget of one request-path drain; a seam for tests, the default is the production value */
+        private readonly float $requestMaxSeconds = self::REQUEST_MAX_SECONDS,
     ) {
     }
 
@@ -149,7 +151,7 @@ final class Outbox implements ResetInterface
             unset($this->written[$key]);
 
             try {
-                $this->drainAll($connection, null, self::REQUEST_MAX_ROWS, self::REQUEST_MAX_SECONDS);
+                $this->drainAll($connection, null, self::REQUEST_MAX_ROWS, $this->requestMaxSeconds);
             } catch (\Throwable $e) {
                 // the transaction has committed: the rows stay for the next drain or the command
                 $this->logger?->error('File outbox could not be processed.', ['exception' => $e]);

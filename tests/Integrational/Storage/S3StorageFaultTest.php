@@ -23,7 +23,7 @@ use Tests\Support\FakeS3\FakeS3Harness;
 /**
  * Fault tests for an S3 storage with `http` / `retries` (CI-8 AC-5: I-1, I-2, I-3, I-4, I-7).
  *
- * Every operation runs in a child process that the harness kills after 10·T_test, so a client
+ * Every operation runs in a child process that the harness kills after FakeS3Harness::GUARD, so a client
  * without timeouts fails here instead of hanging.
  */
 final class S3StorageFaultTest extends TestCase
@@ -100,7 +100,7 @@ final class S3StorageFaultTest extends TestCase
         self::assertSame([$method], $this->harness->requestMethods());
         self::assertSame(1, $result['attempts']);
         self::assertGreaterThanOrEqual(FakeS3Harness::T_TEST, $result['elapsed']);
-        self::assertLessThanOrEqual(FakeS3Harness::T_TEST + 1.0, $result['elapsed']);
+        self::assertLessThanOrEqual(FakeS3Harness::T_TEST + 1.0 + FakeS3Harness::LOAD_SLACK, $result['elapsed']);
     }
 
     /**

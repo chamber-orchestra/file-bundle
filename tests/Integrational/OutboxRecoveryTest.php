@@ -15,6 +15,7 @@ use ChamberOrchestra\FileBundle\Command\OutboxProcessCommand;
 use ChamberOrchestra\FileBundle\Events\FileInvalidationEvent;
 use ChamberOrchestra\FileBundle\Events\PostRemoveEvent;
 use ChamberOrchestra\FileBundle\Events\PreRemoveEvent;
+use ChamberOrchestra\FileBundle\Handler\Handler;
 use ChamberOrchestra\FileBundle\Outbox\Outbox;
 use ChamberOrchestra\FileBundle\Storage\StorageResolver;
 use Doctrine\DBAL\Connection;
@@ -553,7 +554,8 @@ class OutboxRecoveryTest extends KernelTestCase
 
     public function testRequestPathDrainHandlesMoreThanOneBatch(): void
     {
-        $outbox = $this->outbox();
+        // the production 5 s request budget depends on the speed of the machine; the test checks the batch logic only
+        $outbox = new Outbox(self::getContainer()->get(Handler::class), null, 3600.0);
         $this->conn()->beginTransaction();
         for ($i = 0; $i < 130; ++$i) {
             \file_put_contents($this->uploadPath.'/f'.$i, 'x');
@@ -564,6 +566,20 @@ class OutboxRecoveryTest extends KernelTestCase
 
         self::assertSame(0, $this->rows());
         self::assertCount(130, $this->invalidated);
+    }
+
+    public function testRequestPathDrainStopsAtItsTimeBudget(): void
+    {
+        $outbox = new Outbox(self::getContainer()->get(Handler::class), null, 0.0);
+        $this->conn()->beginTransaction();
+        for ($i = 0; $i < 130; ++$i) {
+            \file_put_contents($this->uploadPath.'/f'.$i, 'x');
+            $outbox->enqueue($this->conn(), Outbox::REMOVE, 'default', new \stdClass(), \stdClass::class, '/f'.$i);
+        }
+        $this->conn()->commit();
+        $outbox->drainWritten();
+
+        self::assertSame(30, $this->rows()); // one batch of 100, the rest is left for the next drain
     }
 
     public function testDrainAllStopsAtItsRowBudget(): void

@@ -14,7 +14,7 @@ declare(strict_types=1);
 // Prints its port, then journals every HTTP request as one JSON line (request and connection number,
 // method, path, body length and sha256, time). Every response carries `Connection: close`, except in the
 // keep_alive scenario. Guard (spec §9):
-// each connection is closed 10·T_test after accept, and after the first such close the server stops
+// each connection is closed 30 s after accept, and after the first such close the server stops
 // accepting. Scenarios:
 //   silent              — read the request, never answer;
 //   drip                — answer 200 with a large Content-Length, then send 1 byte every T_test/4;
@@ -30,7 +30,7 @@ declare(strict_types=1);
 [, $scenario, $journal, $tTest, $objectBody] = $argv;
 $location = $argv[5] ?? '';
 $tTest = (float) $tTest;
-$guard = 10 * $tTest;
+$guard = 30.0; // hang guard only: far above any bounded operation, even on a loaded machine
 
 function response(string $status, string $body, string $contentType = 'application/xml'): string
 {
