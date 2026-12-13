@@ -29,10 +29,16 @@ class FileSystemRemovalCrashTest extends TestCase
 
     protected function tearDown(): void
     {
-        foreach (\glob($this->dir.'/*') ?: [] as $f) {
+        foreach (\array_merge(\glob($this->dir.'/*') ?: [], \glob($this->dir.'/'.FileSystemStorage::CLAIMS_DIR.'/*') ?: []) as $f) {
             @\unlink($f);
         }
+        @\rmdir($this->dir.'/'.FileSystemStorage::CLAIMS_DIR);
         @\rmdir($this->dir);
+    }
+
+    private function claim(string $path): string
+    {
+        return $this->dir.'/'.FileSystemStorage::CLAIMS_DIR.'/'.\hash('xxh128', $path);
     }
 
     private function killChild(string $path, string $version, bool $lie): void
@@ -50,7 +56,8 @@ class FileSystemRemovalCrashTest extends TestCase
         $this->killChild($path, $version, false);
 
         self::assertTrue($this->storage->removeIfVersion($path, $version), 'a pending claim is not "already gone"');
-        self::assertSame([], \glob($this->dir.'/*'), 'neither the file nor an orphaned claim is left');
+        self::assertSame([], \glob($this->dir.'/*'), 'the file is gone');
+        self::assertSame([], \glob($this->dir.'/'.FileSystemStorage::CLAIMS_DIR.'/*'), 'no orphaned claim is left');
     }
 
     public function testRetryAfterACrashPutsAReplacementBack(): void
@@ -77,7 +84,7 @@ class FileSystemRemovalCrashTest extends TestCase
         $storage = new readonly class($this->dir) extends FileSystemStorage {
             public function version(string $resolvedPath): string
             {
-                return \str_contains($resolvedPath, '.removing') ? parent::version($resolvedPath) : 'expected'; // a replacement slipped in after the check
+                return \str_contains($resolvedPath, FileSystemStorage::CLAIMS_DIR) ? parent::version($resolvedPath) : 'expected'; // a replacement slipped in after the check
             }
 
             protected function exclusiveLink(string $from, string $to): bool
@@ -92,10 +99,10 @@ class FileSystemRemovalCrashTest extends TestCase
             $storage->removeIfVersion($path, 'expected');
             self::fail('expected OwnershipLostException');
         } catch (OwnershipLostException $e) {
-            self::assertStringContainsString($path.'.removing', $e->getMessage());
+            self::assertStringContainsString($this->claim($path), $e->getMessage());
         }
         // no hard links: the claim is kept and nothing is renamed over a name
-        self::assertFileExists($path.'.removing');
+        self::assertFileExists($this->claim($path));
         self::assertFileDoesNotExist($path);
     }
 
@@ -110,7 +117,7 @@ class FileSystemRemovalCrashTest extends TestCase
 
             public function version(string $resolvedPath): string
             {
-                return \str_contains($resolvedPath, '.removing') ? parent::version($resolvedPath) : 'expected';
+                return \str_contains($resolvedPath, FileSystemStorage::CLAIMS_DIR) ? parent::version($resolvedPath) : 'expected';
             }
 
             protected function exclusiveLink(string $from, string $to): bool
@@ -128,7 +135,7 @@ class FileSystemRemovalCrashTest extends TestCase
         } catch (OwnershipLostException) {
         }
         self::assertSame('newcomer', \file_get_contents($path));
-        self::assertSame('replacement', \file_get_contents($path.'.removing'));
+        self::assertSame('replacement', \file_get_contents($this->claim($path)));
     }
 
     public function testAForeignFileIsNeverMovedAndAMissingOneWithoutClaimIsGone(): void
@@ -143,5 +150,45 @@ class FileSystemRemovalCrashTest extends TestCase
         } catch (OwnershipLostException) {
         }
         self::assertSame([$path], \glob($this->dir.'/*'));
+    }
+
+    public function testUserFileNamedLikeAClaimCoexistsAndIsNeverTouched(): void
+    {
+        $a = $this->dir.'/report.pdf';
+        $b = $this->dir.'/report.pdf.removing';
+        \file_put_contents($a, 'one');
+        \file_put_contents($b, 'two');
+
+        self::assertTrue($this->storage->removeIfVersion($a, $this->storage->version($a)));
+        self::assertFileDoesNotExist($a);
+        self::assertSame('two', \file_get_contents($b));
+
+        \file_put_contents($a, 'one');
+        self::assertTrue($this->storage->removeIfVersion($b, $this->storage->version($b)));
+        self::assertFileDoesNotExist($b);
+        self::assertSame('one', \file_get_contents($a));
+    }
+
+    public function testCrashWhileRemovingNextToAFileNamedLikeAClaimStillRecovers(): void
+    {
+        $a = $this->dir.'/report.pdf';
+        $b = $this->dir.'/report.pdf.removing';
+        \file_put_contents($a, 'one');
+        \file_put_contents($b, 'two');
+        $version = $this->storage->version($a);
+
+        $this->killChild($a, $version, false);
+        self::assertFileDoesNotExist($a);
+        self::assertSame('two', \file_get_contents($b));
+
+        self::assertTrue($this->storage->removeIfVersion($a, $version));
+        self::assertSame([$b], \glob($this->dir.'/*'));
+        self::assertSame([], \glob($this->dir.'/'.FileSystemStorage::CLAIMS_DIR.'/*'));
+    }
+
+    public function testTheClaimsDirectoryIsReserved(): void
+    {
+        $this->expectException(\ChamberOrchestra\FileBundle\Exception\RuntimeException::class);
+        $this->storage->resolvePath('/'.FileSystemStorage::CLAIMS_DIR.'/x');
     }
 }

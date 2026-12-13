@@ -18,6 +18,9 @@ use Symfony\Component\HttpFoundation\File\File;
 
 readonly class FileSystemStorage implements StorageInterface, VersionAwareStorageInterface
 {
+    /** Reserved top-level directory of the storage root: removal claims live here, apart from user files. */
+    public const CLAIMS_DIR = '.file-bundle-claims';
+
     private string $uploadPath;
     private ?string $uriPrefix;
 
@@ -30,6 +33,7 @@ readonly class FileSystemStorage implements StorageInterface, VersionAwareStorag
     public function upload(File $file, NamingStrategyInterface $namingStrategy, string $prefix = ''): string
     {
         $prefix = '' !== $prefix ? '/'.\trim($prefix, '/') : '';
+        $this->assertNotReserved($prefix);
         $uploadPath = $this->resolvePath($prefix);
 
         if (!\is_dir($uploadPath)) {
@@ -37,6 +41,9 @@ readonly class FileSystemStorage implements StorageInterface, VersionAwareStorag
         }
 
         $name = $namingStrategy->name($file, $uploadPath);
+        if ('' === $prefix && self::CLAIMS_DIR === $name) {
+            throw new RuntimeException(\sprintf('The file name "%s" is reserved.', $name));
+        }
 
         if (\str_contains($name, '/') || \str_contains($name, '\\') || \str_contains($name, '..')) {
             throw new RuntimeException(\sprintf('Invalid filename "%s" returned by naming strategy "%s". Filenames must not contain directory separators or "..".', $name, $namingStrategy::class));
@@ -99,7 +106,11 @@ readonly class FileSystemStorage implements StorageInterface, VersionAwareStorag
      * Ownership protocol of the file system: a name is only ever created exclusively (see upload()) and a stored file
      * is never rewritten in place, so a name changes hands only by unlink + create.
      *
-     * Crash-safe removal, one deterministic claim name per path ("<path>.removing"):
+     * Crash-safe removal, one deterministic claim per path: "<root>/.file-bundle-claims/<xxh128 of the path>". The claim
+     * lives in a reserved directory of the storage root (created lazily, same file system, so the rename is atomic),
+     * never next to user files: a user file such as "report.pdf.removing" cannot collide with it, and resolvePath()
+     * and upload() refuse that directory name, so it is never served or produced as user content. Claims of 8.2.3
+     * ("<path>.removing") are not recognised any more.
      *  1. a claim that already exists is a removal that died half way: it is settled first (step 4);
      *  2. the identity of the name is checked BEFORE anything is moved: a missing name is "gone" (false), a different
      *     file is "ownership lost", so a file that is not ours is never even touched;
@@ -115,7 +126,7 @@ readonly class FileSystemStorage implements StorageInterface, VersionAwareStorag
      */
     public function removeIfVersion(string $resolvedPath, string $version): bool
     {
-        $claim = $resolvedPath.'.removing';
+        $claim = $this->claimPath($resolvedPath);
 
         if (!\file_exists($claim) && !\is_link($claim)) {
             $current = $this->version($resolvedPath);
@@ -124,6 +135,10 @@ readonly class FileSystemStorage implements StorageInterface, VersionAwareStorag
             }
             if ($current !== $version) {
                 throw new OwnershipLostException(\sprintf('The file "%s" is not the one the operation was recorded for.', $resolvedPath));
+            }
+
+            if (!\is_dir(\dirname($claim)) && !@\mkdir(\dirname($claim), 0755, true) && !\is_dir(\dirname($claim))) {
+                throw new RuntimeException(\sprintf('Cannot create the claims directory for "%s".', $resolvedPath));
             }
 
             if (!@\rename($resolvedPath, $claim)) {
@@ -158,6 +173,18 @@ readonly class FileSystemStorage implements StorageInterface, VersionAwareStorag
         }
 
         throw new OwnershipLostException(\sprintf('The file "%s" is not the one the operation was recorded for.', $resolvedPath));
+    }
+
+    private function claimPath(string $resolvedPath): string
+    {
+        return $this->uploadPath.'/'.self::CLAIMS_DIR.'/'.\hash('xxh128', $resolvedPath);
+    }
+
+    private function assertNotReserved(string $path): void
+    {
+        if (self::CLAIMS_DIR === \explode('/', \ltrim($path, '/'))[0]) {
+            throw new RuntimeException(\sprintf('The path "%s" is reserved.', $path));
+        }
     }
 
     /**
@@ -239,6 +266,8 @@ readonly class FileSystemStorage implements StorageInterface, VersionAwareStorag
         if (\str_contains($path, '..')) {
             throw new RuntimeException(\sprintf('Path traversal detected: "%s" contains "..".', $path));
         }
+
+        $this->assertNotReserved($path);
 
         return $this->uploadPath.$path;
     }

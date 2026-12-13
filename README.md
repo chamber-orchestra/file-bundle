@@ -837,9 +837,11 @@ MIT License. See [LICENSE](LICENSE) for details.
   treated as unique: the removal keeps the ETag precondition (`If-Match`) for it, like on an unversioned bucket.
   A recorded identity with an empty ETag and the version id `null` is refused instead of deleted.
 - **File system:** `removeIfVersion()` is crash-safe now. The identity of the name is checked before anything is moved;
-  the file is then claimed under the one deterministic name `<path>.removing` (it was a random `*.removing` name), and
-  checked again on the claim. A process that dies in between leaves the file under its name or under the claim; the
+  the file is then claimed under one deterministic name in the reserved directory `<root>/.file-bundle-claims/`
+  (`xxh128` of the path; created lazily, same file system, so the rename stays atomic), apart from user files, so a user
+  file such as `report.pdf.removing` never collides with a claim. The directory name is refused by `resolvePath()` and
+  `upload()`, so it is never served as user content. The file is checked again on the claim. A process that dies in between leaves the file under its name or under the claim; the
   next attempt finds the claim, unlinks it if it is the expected file, otherwise puts it back. Putting back is only
   done by an exclusive hard link, never over a file that took the name: if that is impossible (name taken, or a file
-  system without hard links) the claim stays and `OwnershipLostException` names it. Claims left by earlier releases
-  (`<path>.<12 hex>.removing`) are not recognised: look for them after an incident and restore or delete them by hand.
+  system without hard links) the claim stays and `OwnershipLostException` names it. Claims left by 8.2.3 (`<path>.removing`) and by earlier
+  releases (`<path>.<12 hex>.removing`) are not recognised any more: look for them after an incident and restore or delete them by hand.

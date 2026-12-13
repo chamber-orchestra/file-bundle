@@ -22,7 +22,7 @@ $storage = new readonly class($dir, null, $version, '1' === $lie) extends FileSy
 
     public function version(string $resolvedPath): string
     {
-        if (\str_contains($resolvedPath, '.removing')) {
+        if (\str_contains($resolvedPath, FileSystemStorage::CLAIMS_DIR)) {
             \exec('kill -9 '.\getmypid());
             \sleep(5);
         }
