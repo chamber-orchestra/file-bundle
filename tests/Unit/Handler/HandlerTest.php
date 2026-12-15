@@ -26,9 +26,9 @@ use ChamberOrchestra\FileBundle\Storage\VersionAwareStorageInterface;
 use ChamberOrchestra\MetadataBundle\Mapping\ExtensionMetadataInterface;
 use PHPUnit\Framework\MockObject\MockObject;
 use PHPUnit\Framework\TestCase;
-use Symfony\Component\EventDispatcher\EventDispatcherInterface;
 use Symfony\Component\HttpFoundation\File\File;
 use Symfony\Component\HttpFoundation\File\UploadedFile;
+use Symfony\Contracts\EventDispatcher\EventDispatcherInterface;
 
 class HandlerTest extends TestCase
 {

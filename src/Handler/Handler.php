@@ -26,7 +26,7 @@ use ChamberOrchestra\FileBundle\Storage\StorageResolver;
 use ChamberOrchestra\FileBundle\Storage\VersionAwareStorageInterface;
 use ChamberOrchestra\FileBundle\Util\ActiveContent;
 use ChamberOrchestra\MetadataBundle\Mapping\ExtensionMetadataInterface;
-use Symfony\Component\EventDispatcher\EventDispatcherInterface;
+use Symfony\Contracts\EventDispatcher\EventDispatcherInterface;
 
 class Handler
 {
