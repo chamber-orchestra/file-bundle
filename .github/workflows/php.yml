@@ -37,6 +37,11 @@ jobs:
           apt-get install -y --no-install-recommends git unzip libpng-dev libjpeg62-turbo-dev libpq-dev
           docker-php-ext-configure gd --with-jpeg
           docker-php-ext-install -j"$(nproc)" gd pdo_pgsql
+          # PHPUnit needs native mbstring. The PHP 8.6 CLI image omits it.
+          if ! php --ri mbstring >/dev/null; then
+            apt-get install -y --no-install-recommends libonig-dev
+            docker-php-ext-install -j"$(nproc)" mbstring
+          fi
           curl -fsSL https://getcomposer.org/download/latest-2.x/composer.phar -o /usr/local/bin/composer
           chmod +x /usr/local/bin/composer
           echo 'memory_limit=-1' > /usr/local/etc/php/conf.d/ci.ini
