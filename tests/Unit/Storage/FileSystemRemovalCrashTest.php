@@ -43,8 +43,17 @@ class FileSystemRemovalCrashTest extends TestCase
 
     private function killChild(string $path, string $version, bool $lie): void
     {
-        \exec(\sprintf('php %s %s %s %s %d', \escapeshellarg(__DIR__.'/../../Support/kill_mid_removal.php'), \escapeshellarg($this->dir), \escapeshellarg($path), \escapeshellarg($version), $lie), $out, $code);
-        self::assertSame(137, $code, 'the child must die by SIGKILL between the claim and the unlink');
+        // A shell can report either the signal or 128 + the signal. Inspect the child directly.
+        $process = \proc_open([\PHP_BINARY, __DIR__.'/../../Support/kill_mid_removal.php', $this->dir, $path, $version, $lie ? '1' : '0'], [], $pipes);
+        self::assertIsResource($process);
+        do {
+            \usleep(1000);
+            $status = \proc_get_status($process);
+        } while ($status['running']);
+        \proc_close($process);
+
+        self::assertTrue($status['signaled']);
+        self::assertSame(9, $status['termsig'], 'the child must die by SIGKILL between the claim and the unlink');
     }
 
     public function testRetryAfterACrashFinishesTheRemovalOfTheExpectedFile(): void

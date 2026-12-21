@@ -13,8 +13,20 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        php: ["8.5", "8.6"]
     # The S3 connect-timeout test needs libcurl >= 8.11 (Debian trixie: 8.14); the runner's Ubuntu 24.04 has 8.5.
-    container: php:8.5-cli-trixie
+    container: php:${{ matrix.php }}-cli-trixie
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_DB: file_test
+          POSTGRES_PASSWORD: postgres
+        options: >-
+          --health-cmd "pg_isready -U postgres -d file_test"
+          --health-interval 5s --health-timeout 5s --health-retries 10
     env:
       COMPOSER_CACHE_DIR: /tmp/composer-cache
 
@@ -22,9 +34,9 @@ jobs:
       - name: Install system tools and Composer
         run: |
           apt-get update
-          apt-get install -y --no-install-recommends git unzip libpng-dev libjpeg62-turbo-dev
+          apt-get install -y --no-install-recommends git unzip libpng-dev libjpeg62-turbo-dev libpq-dev
           docker-php-ext-configure gd --with-jpeg
-          docker-php-ext-install -j"$(nproc)" gd
+          docker-php-ext-install -j"$(nproc)" gd pdo_pgsql
           curl -fsSL https://getcomposer.org/download/latest-2.x/composer.phar -o /usr/local/bin/composer
           chmod +x /usr/local/bin/composer
           echo 'memory_limit=-1' > /usr/local/etc/php/conf.d/ci.ini
@@ -43,18 +55,22 @@ jobs:
           path: |
             vendor
             /tmp/composer-cache/files
-          key: ${{ runner.os }}-php-8.5-trixie-composer-${{ hashFiles('**/composer.lock') }}
+          key: ${{ runner.os }}-php-${{ matrix.php }}-trixie-composer-${{ hashFiles('**/composer.*') }}
           restore-keys: |
-            ${{ runner.os }}-php-8.5-trixie-composer-
+            ${{ runner.os }}-php-${{ matrix.php }}-trixie-composer-
 
       - name: Install dependencies
         run: composer install --prefer-dist --no-progress --no-interaction
 
       - name: Run test suite
+        env:
+          # Keep the SQLite run and exercise cross-process outbox recovery on PostgreSQL.
+          FILE_TEST_DB_URL: ${{ matrix.php == '8.6' && 'postgresql://postgres:postgres@postgres:5432/file_test?serverVersion=18' || '' }}
         run: composer run-script test
 
       - name: Run PHPStan
         run: composer run-script analyse
 
       - name: Run PHP-CS-Fixer
+        if: matrix.php == '8.5'
         run: composer run-script cs-check

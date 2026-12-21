@@ -20,6 +20,7 @@ use ChamberOrchestra\FileBundle\Storage\FileSystemStorage;
 use ChamberOrchestra\FileBundle\Storage\S3RedirectGuard;
 use ChamberOrchestra\FileBundle\Storage\S3Storage;
 use ChamberOrchestra\FileBundle\Storage\StorageResolver;
+use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
 use Symfony\Component\DependencyInjection\ContainerBuilder;
 use Symfony\Component\DependencyInjection\Definition;
@@ -115,6 +116,79 @@ class ChamberOrchestraFileExtensionTest extends TestCase
 
         self::assertTrue($container->getDefinition(Outbox::class)->getArgument('$workerOnly'));
         self::assertFalse($container->hasDefinition(OutboxDrainSubscriber::class));
+    }
+
+    #[TestWith(['false', false])]
+    #[TestWith(['true', true])]
+    public function testWorkerOnlyOutboxUsesTheResolvedEnvFlag(string $value, bool $workerOnly): void
+    {
+        $container = new ContainerBuilder();
+        $container->setParameter('kernel.project_dir', '/project');
+        $container->setParameter('env(TEST_FILE_OUTBOX_WORKER_ONLY)', $value);
+        $extension = new ChamberOrchestraFileExtension();
+        $container->registerExtension($extension);
+        $container->loadFromExtension($extension->getAlias(), [
+            'outbox_worker_only' => '%env(bool:TEST_FILE_OUTBOX_WORKER_ONLY)%',
+            'storages' => ['default' => ['driver' => 'file_system', 'path' => '/var/uploads']],
+        ]);
+        $container->getCompilerPassConfig()->setOptimizationPasses([]);
+        $container->getCompilerPassConfig()->setRemovingPasses([]);
+        $container->compile();
+
+        self::assertSame(!$workerOnly, $container->hasDefinition(OutboxDrainSubscriber::class));
+        self::assertSame($workerOnly, $container->getDefinition(Outbox::class)->getArguments()['$workerOnly'] ?? false);
+    }
+
+    #[TestWith(['false', false])]
+    #[TestWith(['true', true])]
+    public function testStorageDecisionsUseResolvedEnvFlags(string $value, bool $enabled): void
+    {
+        $container = new ContainerBuilder();
+        $container->setParameter('kernel.project_dir', '/project');
+        $container->setParameter('env(TEST_STORAGE_FLAG)', $value);
+        $flag = '%env(bool:TEST_STORAGE_FLAG)%';
+        $extension = new ChamberOrchestraFileExtension();
+        $container->registerExtension($extension);
+        $container->loadFromExtension($extension->getAlias(), [
+            'storages' => [
+                'scores' => [
+                    'allow_active_content' => $flag,
+                    'path_style' => $flag,
+                    'http' => self::HTTP + ['forbid_reuse' => $flag],
+                ] + self::SCORES_S3,
+            ],
+        ]);
+        $container->getCompilerPassConfig()->setOptimizationPasses([]);
+        $container->getCompilerPassConfig()->setRemovingPasses([]);
+        $container->compile();
+
+        self::assertSame($enabled ? ['scores', 'default'] : [], $container->getDefinition(Handler::class)->getArgument('$activeContentStorages'));
+        $client = self::scoresClient($container)->getArgument(0);
+        self::assertSame($enabled, $client['use_path_style_endpoint'] ?? false);
+        self::assertSame($enabled, $client['http']['curl'][\CURLOPT_FORBID_REUSE] ?? false);
+    }
+
+    public function testStorageSelectionUsesResolvedEnvValues(): void
+    {
+        $container = new ContainerBuilder();
+        $container->setParameter('kernel.project_dir', '/project');
+        $container->setParameter('env(TEST_DEFAULT_STORAGE)', 'scores');
+        $container->setParameter('env(TEST_STORAGE_DRIVER)', 's3');
+        $extension = new ChamberOrchestraFileExtension();
+        $container->registerExtension($extension);
+        $container->loadFromExtension($extension->getAlias(), [
+            'default_storage' => '%env(TEST_DEFAULT_STORAGE)%',
+            'storages' => [
+                'local' => ['driver' => 'file_system'],
+                'scores' => ['driver' => '%env(TEST_STORAGE_DRIVER)%', 'allow_active_content' => true] + self::SCORES_S3,
+            ],
+        ]);
+        $container->getCompilerPassConfig()->setOptimizationPasses([]);
+        $container->getCompilerPassConfig()->setRemovingPasses([]);
+        $container->compile();
+
+        self::assertSame(S3Storage::class, $container->getDefinition('chamber_orchestra_file.storage.scores')->getClass());
+        self::assertSame(['scores', 'default'], $container->getDefinition(Handler::class)->getArgument('$activeContentStorages'));
     }
 
     public function testS3ClientArgumentsWithoutKeysEqual814(): void

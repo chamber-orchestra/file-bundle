@@ -319,6 +319,12 @@ chamber_orchestra_file:
 | `storages.*.retries.max_attempts` | `int` | — | Total attempts, the first one included, >= 1; required when `retries` is set (s3 driver only) |
 | `archive_path` | `string` | `%kernel.project_dir%/var/archive` | Local directory for archived files (`Behaviour::Archive`) |
 
+Symfony 8.2 resolves `default_storage`, `outbox_worker_only` and the storage options `enabled`, `driver`,
+`allow_active_content`, `path_style` and `http.forbid_reuse` when compiling the container. Use
+`'%env(bool:ALLOW_ACTIVE_CONTENT)%'` for a boolean and lowercase `file_system` or `s3` for an environment-supplied
+driver. Set these values before warming the cache and rebuild the container when they change. Storage credentials
+can still use runtime environment variables.
+
 ## Entity Attributes
 
 ### `#[Uploadable]`
