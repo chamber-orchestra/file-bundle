@@ -14,6 +14,8 @@ namespace ChamberOrchestra\FileBundle\Outbox;
 use ChamberOrchestra\FileBundle\Exception\OwnershipLostException;
 use ChamberOrchestra\FileBundle\Handler\Handler;
 use Doctrine\DBAL\Connection;
+use Doctrine\DBAL\Connections\PrimaryReadReplicaConnection;
+use Doctrine\DBAL\Platforms\PostgreSQLPlatform;
 use Doctrine\DBAL\Schema\Schema;
 use Doctrine\DBAL\Types\Types;
 use Psr\Log\LoggerInterface;
@@ -36,6 +38,8 @@ final class Outbox implements ResetInterface
     /** the identity lookup failed at enqueue: the object cannot be told from a replacement later, so it is never touched */
     public const string VERSION_UNKNOWN = '?';
 
+    private const string CLAIM = 'UPDATE '.self::TABLE.' SET locked_until = ? WHERE id = ? AND locked_until <= ? AND available_at <= ?';
+    private const string ROW_COLUMNS = 'id, operation, storage, path, uri, version, archived, removed, invalidated, attempts';
     private const int LEASE_SECONDS = 300;
     private const int MAX_BACKOFF_SECONDS = 3600;
     private const int REQUEST_MAX_ROWS = 1000;
@@ -216,12 +220,18 @@ final class Outbox implements ResetInterface
             return [0, 0];
         }
 
+        // A PostgreSQL claim returns a result set, so DBAL cannot infer that it is a write.
+        if ($connection instanceof PrimaryReadReplicaConnection) {
+            $connection->ensureConnectedToPrimary();
+        }
+
         $now ??= \time();
         $rows = $connection->fetchFirstColumn(
             'SELECT id FROM '.self::TABLE.' WHERE available_at <= ? AND locked_until <= ? ORDER BY created_at, id LIMIT '.$limit,
             [$now, $now],
         );
 
+        $returning = $connection->getDatabasePlatform() instanceof PostgreSQLPlatform;
         $attempted = $done = 0;
         foreach ($rows as $id) {
             // Check before taking the lease. A claimed row must be completed or rescheduled.
@@ -229,22 +239,17 @@ final class Outbox implements ResetInterface
                 break;
             }
 
-            // atomic claim: a concurrent drainer gets 0 affected rows and skips the row; the row may have changed
-            // (processed, failed into backoff) since the id was selected, hence the same conditions again
-            $claimed = $connection->executeStatement(
-                'UPDATE '.self::TABLE.' SET locked_until = ? WHERE id = ? AND locked_until <= ? AND available_at <= ?',
-                [$now + self::LEASE_SECONDS, $id, $now, $now],
-            );
-            if (1 !== $claimed) {
+            // Recheck eligibility atomically. The initial IDs may already have been processed
+            // or put into backoff. Only the state at or after the claim is authoritative.
+            $params = [$now + self::LEASE_SECONDS, $id, $now, $now];
+            if (!$returning && 1 !== $connection->executeStatement(self::CLAIM, $params)) {
                 continue;
             }
 
-            // only the state read after the claim is current: nobody else works on the row now
             /** @var array{id: string, operation: string, storage: string, path: string, uri: string|null, version: string|null, archived: int|string, removed: int|string, invalidated: int|string, attempts: int|string}|false $row */
-            $row = $connection->fetchAssociative(
-                'SELECT id, operation, storage, path, uri, version, archived, removed, invalidated, attempts FROM '.self::TABLE.' WHERE id = ?',
-                [$id],
-            );
+            $row = $returning
+                ? $connection->fetchAssociative(self::CLAIM.' RETURNING '.self::ROW_COLUMNS, $params)
+                : $connection->fetchAssociative('SELECT '.self::ROW_COLUMNS.' FROM '.self::TABLE.' WHERE id = ?', [$id]);
             if (false === $row) {
                 continue;
             }
@@ -301,6 +306,7 @@ final class Outbox implements ResetInterface
         $touchable = null === $expected || ('' !== $expected && self::VERSION_UNKNOWN !== $expected);
 
         if (1 !== (int) $row['removed']) {
+            $markedRemoved = false;
             if (!$touchable) {
                 // '' = nothing was stored; otherwise the original is unidentified: leaving it is the safe error
                 if ('' !== $expected) {
@@ -316,8 +322,9 @@ final class Outbox implements ResetInterface
 
                     // pre/post remove events are dispatched only while the originating entity is still in memory
                     if (self::REMOVE === $row['operation'] && null !== ($entity = $this->entities[$id] ?? null)) {
-                        $this->handler->remove($entity, $row['storage'], $row['path'], static function () use ($mark): void {
+                        $this->handler->remove($entity, $row['storage'], $row['path'], static function () use ($mark, &$markedRemoved): void {
                             $mark('removed');
+                            $markedRemoved = true;
                         }, $expected);
                     } else {
                         $this->handler->discard($row['storage'], $row['path'], $expected);
@@ -326,7 +333,9 @@ final class Outbox implements ResetInterface
                     $this->logger?->warning('File left in the storage: another object took over its name.', ['storage' => $row['storage'], 'path' => $row['path'], 'exception' => $e]);
                 }
             }
-            $mark('removed');
+            if (!$markedRemoved) {
+                $mark('removed');
+            }
         }
 
         if (1 !== (int) $row['invalidated']) {

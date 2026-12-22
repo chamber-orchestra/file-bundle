@@ -409,6 +409,11 @@ transaction, idempotently:
 - by `bin/console chamber:file:outbox:process [--connection=name]` — run it from cron/supervisor as the guaranteed
   path and for retries.
 
+On PostgreSQL each cleanup operation claims its lease and reads the current row in one
+`UPDATE … RETURNING` statement on the primary. Other platforms read the row after a successful
+conditional update. In both cases inline removal records the completed stage once, before
+`PostRemoveEvent`, so a listener failure can be retried without removing the file again.
+
 Versioned filesystem archives compare the open source handle's inode and size to the recorded identity before
 opening the destination. Matching metadata still requires a full content hash check. The copy uses one read
 buffer of at most 256 KiB and discards the partial file if the final identity differs.

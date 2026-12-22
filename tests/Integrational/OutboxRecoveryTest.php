@@ -19,10 +19,15 @@ use ChamberOrchestra\FileBundle\EventSubscriber\OutboxDrainSubscriber;
 use ChamberOrchestra\FileBundle\Handler\Handler;
 use ChamberOrchestra\FileBundle\Outbox\Outbox;
 use ChamberOrchestra\FileBundle\Storage\StorageResolver;
+use Doctrine\DBAL\Configuration;
 use Doctrine\DBAL\Connection;
+use Doctrine\DBAL\DriverManager;
+use Doctrine\DBAL\Logging\Middleware;
+use Doctrine\DBAL\Platforms\PostgreSQLPlatform;
 use Doctrine\ORM\EntityManagerInterface;
 use Doctrine\ORM\Tools\SchemaTool;
 use PHPUnit\Framework\Attributes\DataProvider;
+use Psr\Log\AbstractLogger;
 use Symfony\Bundle\FrameworkBundle\Test\KernelTestCase;
 use Symfony\Component\Console\Tester\CommandTester;
 use Symfony\Component\HttpFoundation\File\UploadedFile;
@@ -162,6 +167,44 @@ class OutboxRecoveryTest extends KernelTestCase
     private function rows(): int
     {
         return (int) $this->conn()->fetchOne('SELECT COUNT(*) FROM chamber_file_outbox');
+    }
+
+    public function testEachClaimReadsFreshStateAndRecordsTheRemovalOnlyOnce(): void
+    {
+        $log = new class extends AbstractLogger {
+            /** @var list<string> */
+            public array $queries = [];
+
+            public function log($level, string|\Stringable $message, array $context = []): void
+            {
+                if (isset($context['sql'])) {
+                    $this->queries[] = $context['sql'];
+                }
+            }
+        };
+        $configuration = new Configuration();
+        $configuration->setMiddlewares([new Middleware($log)]);
+        $connection = DriverManager::getConnection($this->conn()->getParams(), $configuration);
+        $connection->beginTransaction();
+        foreach (['/one', '/two'] as $path) {
+            \file_put_contents($this->uploadPath.$path, 'payload');
+            $this->outbox()->enqueue($connection, Outbox::REMOVE, 'default', new \stdClass(), \stdClass::class, $path);
+        }
+        $connection->commit();
+
+        $log->queries = [];
+        self::assertSame(2, $this->outbox()->drain($connection));
+        self::assertSame(2, $this->storage->removes);
+        self::assertCount(2, $this->invalidated);
+        self::assertSame(0, $this->rows());
+
+        $sql = \implode("\n", $log->queries);
+        self::assertSame(2, \substr_count($sql, 'SET locked_until ='));
+        self::assertSame(2, \substr_count($sql, 'SET removed ='));
+        if ($connection->getDatabasePlatform() instanceof PostgreSQLPlatform) {
+            self::assertSame(2, \substr_count($sql, 'RETURNING '));
+            self::assertSame(1, \substr_count($sql, 'SELECT '), 'Only the batch of candidate IDs needs a SELECT');
+        }
     }
 
     public function testFailingNewDownloadNeverDeletesTheNewVersionBehindAnOldArchive(): void
