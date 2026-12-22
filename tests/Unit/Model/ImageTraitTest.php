@@ -97,7 +97,6 @@ class ImageTraitTest extends TestCase
         $image = \imagecreatetruecolor($width, $height);
         $path = $this->tempDir.'/test.png';
         \imagepng($image, $path);
-        \imagedestroy($image);
 
         return $path;
     }

@@ -32,51 +32,51 @@ use Symfony\Contracts\EventDispatcher\EventDispatcherInterface;
 
 class HandlerTest extends TestCase
 {
-    private StorageInterface&MockObject $storage;
-    private EventDispatcherInterface&MockObject $dispatcher;
-    private ExtensionMetadataInterface&MockObject $metadata;
-    private Handler $handler;
-    private UploadableConfiguration $config;
-
-    protected function setUp(): void
+    private function handler(?StorageInterface $storage = null, ?EventDispatcherInterface $dispatcher = null): Handler
     {
-        $this->storage = $this->createMock(StorageInterface::class);
-        $this->dispatcher = $this->createMock(EventDispatcherInterface::class);
-        $this->metadata = $this->createMock(ExtensionMetadataInterface::class);
-
         $resolver = new StorageResolver();
-        $resolver->add('default', $this->storage);
+        $resolver->add('default', $storage ?? $this->createStub(StorageInterface::class));
 
-        $this->handler = new Handler($resolver, $this->dispatcher, \sys_get_temp_dir().'/file_bundle_archive_test');
+        return new Handler($resolver, $dispatcher ?? $this->createStub(EventDispatcherInterface::class), \sys_get_temp_dir().'/file_bundle_archive_test');
+    }
 
-        $this->config = new UploadableConfiguration(new Uploadable(prefix: 'test'));
-        $this->config->mapField('file', ['upload' => true, 'mappedBy' => 'filePath']);
-        $this->config->mapField('filePath', ['inversedBy' => 'file']);
+    private function metadata(object $entity, string $field, mixed $value, bool $configured = true): ExtensionMetadataInterface&MockObject
+    {
+        $config = new UploadableConfiguration(new Uploadable(prefix: 'test'));
+        $config->mapField('file', ['upload' => true, 'mappedBy' => 'filePath']);
+        $config->mapField('filePath', ['inversedBy' => 'file']);
 
-        $this->metadata->method('getConfiguration')
+        $metadata = $this->createMock(ExtensionMetadataInterface::class);
+        $metadata->expects($configured ? self::once() : self::never())
+            ->method('getConfiguration')
             ->with(UploadableConfiguration::class)
-            ->willReturn($this->config);
+            ->willReturn($config);
+        $metadata->expects(self::once())
+            ->method('getFieldValue')
+            ->with($entity, $field)
+            ->willReturn($value);
+
+        return $metadata;
     }
 
     public function testNotifySetsRelativePath(): void
     {
+        $storage = $this->createMock(StorageInterface::class);
         $tmpFile = \tempnam(\sys_get_temp_dir(), 'test');
         \file_put_contents($tmpFile, 'content');
         $file = new File($tmpFile);
         $entity = new \stdClass();
 
-        $this->metadata->method('getFieldValue')
-            ->with($entity, 'file')
-            ->willReturn($file);
+        $metadata = $this->metadata($entity, 'file', $file);
 
-        $this->storage->method('resolveRelativePath')
+        $storage->expects(self::once())->method('resolveRelativePath')
             ->willReturn('/test/file.txt');
 
-        $this->metadata->expects(self::once())
+        $metadata->expects(self::once())
             ->method('setFieldValue')
             ->with($entity, 'filePath', '/test/file.txt');
 
-        $this->handler->notify($this->metadata, $entity, 'file');
+        $this->handler($storage)->notify($metadata, $entity, 'file');
 
         \unlink($tmpFile);
     }
@@ -85,50 +85,45 @@ class HandlerTest extends TestCase
     {
         $entity = new \stdClass();
 
-        $this->metadata->method('getFieldValue')
-            ->with($entity, 'file')
-            ->willReturn(null);
+        $metadata = $this->metadata($entity, 'file', null);
 
-        $this->metadata->expects(self::once())
+        $metadata->expects(self::once())
             ->method('setFieldValue')
             ->with($entity, 'filePath', null);
 
-        $this->handler->notify($this->metadata, $entity, 'file');
+        $this->handler()->notify($metadata, $entity, 'file');
     }
 
     public function testNotifyIgnoresNonFileValues(): void
     {
         $entity = new \stdClass();
 
-        $this->metadata->method('getFieldValue')
-            ->with($entity, 'file')
-            ->willReturn('string-value');
+        $metadata = $this->metadata($entity, 'file', 'string-value', configured: false);
 
-        $this->metadata->expects(self::never())
+        $metadata->expects(self::never())
             ->method('setFieldValue');
 
-        $this->handler->notify($this->metadata, $entity, 'file');
+        $this->handler()->notify($metadata, $entity, 'file');
     }
 
     public function testUpdateSetsPathFromInversedBy(): void
     {
+        $storage = $this->createMock(StorageInterface::class);
         $tmpFile = \tempnam(\sys_get_temp_dir(), 'test');
         \file_put_contents($tmpFile, 'content');
         $file = new File($tmpFile);
         $entity = new \stdClass();
 
-        $this->metadata->method('getFieldValue')
-            ->with($entity, 'file')
-            ->willReturn($file);
+        $metadata = $this->metadata($entity, 'file', $file);
 
-        $this->storage->method('resolveRelativePath')
+        $storage->expects(self::once())->method('resolveRelativePath')
             ->willReturn('/test/file.txt');
 
-        $this->metadata->expects(self::once())
+        $metadata->expects(self::once())
             ->method('setFieldValue')
             ->with($entity, 'filePath', '/test/file.txt');
 
-        $this->handler->update($this->metadata, $entity, 'filePath');
+        $this->handler($storage)->update($metadata, $entity, 'filePath');
 
         \unlink($tmpFile);
     }
@@ -137,65 +132,62 @@ class HandlerTest extends TestCase
     {
         $entity = new \stdClass();
 
-        $this->metadata->method('getFieldValue')
-            ->with($entity, 'file')
-            ->willReturn(null);
+        $metadata = $this->metadata($entity, 'file', null);
 
-        $this->metadata->expects(self::once())
+        $metadata->expects(self::once())
             ->method('setFieldValue')
             ->with($entity, 'filePath', null);
 
-        $this->handler->update($this->metadata, $entity, 'filePath');
+        $this->handler()->update($metadata, $entity, 'filePath');
     }
 
     public function testUploadDelegatesToStorageAndCreatesModelFile(): void
     {
+        $storage = $this->createMock(StorageInterface::class);
         $tmpFile = \tempnam(\sys_get_temp_dir(), 'test');
         \file_put_contents($tmpFile, 'content');
         $file = new UploadedFile($tmpFile, 'original.txt', 'text/plain', null, true);
         $entity = new \stdClass();
 
-        $this->metadata->method('getFieldValue')
-            ->with($entity, 'file')
-            ->willReturn($file);
+        $metadata = $this->metadata($entity, 'file', $file);
 
-        $this->storage->method('upload')
+        $storage->expects(self::once())->method('upload')
             ->willReturn('/test/hashed.txt');
 
-        $this->storage->method('resolvePath')
+        $storage->expects(self::once())->method('resolvePath')
             ->with('/test/hashed.txt')
             ->willReturn('/uploads/test/hashed.txt');
 
-        $this->storage->method('resolveUri')
+        $storage->expects(self::once())->method('resolveUri')
             ->with('/test/hashed.txt')
             ->willReturn('/uploads/test/hashed.txt');
 
-        $this->metadata->expects(self::once())
+        $metadata->expects(self::once())
             ->method('setFieldValue')
             ->with($entity, 'file', self::isInstanceOf(\ChamberOrchestra\FileBundle\Model\File::class));
 
-        $this->handler->upload($this->metadata, $entity, 'filePath');
+        $this->handler($storage)->upload($metadata, $entity, 'filePath');
 
         @\unlink($tmpFile);
     }
 
     public function testUploadDispatchesPreAndPostUploadEvents(): void
     {
+        $storage = $this->createMock(StorageInterface::class);
+        $dispatcher = $this->createMock(EventDispatcherInterface::class);
         $tmpFile = \tempnam(\sys_get_temp_dir(), 'test');
         \file_put_contents($tmpFile, 'content');
         $file = new UploadedFile($tmpFile, 'nocturne.pdf', 'application/pdf', null, true);
         $entity = new \stdClass();
 
-        $this->metadata->method('getFieldValue')
-            ->with($entity, 'file')
-            ->willReturn($file);
+        $metadata = $this->metadata($entity, 'file', $file);
 
-        $this->storage->method('upload')->willReturn('/test/nocturne.pdf');
-        $this->storage->method('resolvePath')->willReturn('/uploads/test/nocturne.pdf');
-        $this->storage->method('resolveUri')->willReturn('/uploads/test/nocturne.pdf');
+        $storage->expects(self::once())->method('upload')->willReturn('/test/nocturne.pdf');
+        $storage->expects(self::once())->method('resolvePath')->willReturn('/uploads/test/nocturne.pdf');
+        $storage->expects(self::once())->method('resolveUri')->willReturn('/uploads/test/nocturne.pdf');
 
         $dispatched = [];
-        $this->dispatcher->expects(self::exactly(2))
+        $dispatcher->expects(self::exactly(2))
             ->method('dispatch')
             ->willReturnCallback(function (object $event) use (&$dispatched): object {
                 $dispatched[] = $event;
@@ -203,7 +195,7 @@ class HandlerTest extends TestCase
                 return $event;
             });
 
-        $this->handler->upload($this->metadata, $entity, 'filePath');
+        $this->handler($storage, $dispatcher)->upload($metadata, $entity, 'filePath');
 
         self::assertInstanceOf(PreUploadEvent::class, $dispatched[0]);
         self::assertSame($entity, $dispatched[0]->entity);
@@ -217,67 +209,64 @@ class HandlerTest extends TestCase
     {
         $entity = new \stdClass();
 
-        $this->metadata->method('getFieldValue')
-            ->with($entity, 'file')
-            ->willReturn('not-a-file');
+        $metadata = $this->metadata($entity, 'file', 'not-a-file');
 
         $this->expectException(RuntimeException::class);
 
-        $this->handler->upload($this->metadata, $entity, 'filePath');
+        $this->handler()->upload($metadata, $entity, 'filePath');
     }
 
     public function testInjectCreatesModelFile(): void
     {
+        $storage = $this->createMock(StorageInterface::class);
         $entity = new \stdClass();
 
-        $this->metadata->method('getFieldValue')
-            ->with($entity, 'filePath')
-            ->willReturn('/test/file.txt');
+        $metadata = $this->metadata($entity, 'filePath', '/test/file.txt');
 
-        $this->storage->method('resolvePath')
+        $storage->expects(self::once())->method('resolvePath')
             ->with('/test/file.txt')
             ->willReturn('/var/uploads/test/file.txt');
 
-        $this->storage->method('resolveUri')
+        $storage->expects(self::once())->method('resolveUri')
             ->with('/test/file.txt')
             ->willReturn('/uploads/test/file.txt');
 
-        $this->metadata->expects(self::once())
+        $metadata->expects(self::once())
             ->method('setFieldValue')
             ->with($entity, 'file', self::isInstanceOf(\ChamberOrchestra\FileBundle\Model\File::class));
 
-        $this->handler->inject($this->metadata, $entity, 'file');
+        $this->handler($storage)->inject($metadata, $entity, 'file');
     }
 
     public function testInjectSetsNullWhenNoPath(): void
     {
         $entity = new \stdClass();
 
-        $this->metadata->method('getFieldValue')
-            ->with($entity, 'filePath')
-            ->willReturn(null);
+        $metadata = $this->metadata($entity, 'filePath', null);
 
-        $this->metadata->expects(self::once())
+        $metadata->expects(self::once())
             ->method('setFieldValue')
             ->with($entity, 'file', null);
 
-        $this->handler->inject($this->metadata, $entity, 'file');
+        $this->handler()->inject($metadata, $entity, 'file');
     }
 
     public function testRemoveDispatchesEventsAndCallsStorage(): void
     {
+        $storage = $this->createMock(StorageInterface::class);
+        $dispatcher = $this->createMock(EventDispatcherInterface::class);
         $entity = new \stdClass();
 
-        $this->storage->method('resolvePath')
+        $storage->expects(self::once())->method('resolvePath')
             ->with('/test/file.txt')
             ->willReturn('/var/uploads/test/file.txt');
 
-        $this->storage->method('resolveUri')
+        $storage->expects(self::once())->method('resolveUri')
             ->with('/test/file.txt')
             ->willReturn('/uploads/test/file.txt');
 
         $dispatched = [];
-        $this->dispatcher->expects(self::exactly(2))
+        $dispatcher->expects(self::exactly(2))
             ->method('dispatch')
             ->willReturnCallback(function (object $event) use (&$dispatched): object {
                 $dispatched[] = $event;
@@ -285,11 +274,11 @@ class HandlerTest extends TestCase
                 return $event;
             });
 
-        $this->storage->expects(self::once())
+        $storage->expects(self::once())
             ->method('remove')
             ->with('/var/uploads/test/file.txt');
 
-        $this->handler->remove($entity, 'default', '/test/file.txt');
+        $this->handler($storage, $dispatcher)->remove($entity, 'default', '/test/file.txt');
 
         self::assertInstanceOf(PreRemoveEvent::class, $dispatched[0]);
         self::assertSame($entity, $dispatched[0]->entity);
@@ -299,13 +288,15 @@ class HandlerTest extends TestCase
 
     public function testRemoveReturnsEarlyForNullPath(): void
     {
-        $this->dispatcher->expects(self::never())
+        $storage = $this->createMock(StorageInterface::class);
+        $dispatcher = $this->createMock(EventDispatcherInterface::class);
+        $dispatcher->expects(self::never())
             ->method('dispatch');
 
-        $this->storage->expects(self::never())
+        $storage->expects(self::never())
             ->method('remove');
 
-        $this->handler->remove(new \stdClass(), 'default', null);
+        $this->handler($storage, $dispatcher)->remove(new \stdClass(), 'default', null);
     }
 
     public function testCopyToArchiveBelongsToTheOperationAndIgnoresAnExistingNamesake(): void
@@ -318,7 +309,7 @@ class HandlerTest extends TestCase
 
         $resolver = new StorageResolver();
         $resolver->add('default', new \ChamberOrchestra\FileBundle\Storage\FileSystemStorage($root.'/store'));
-        $handler = new Handler($resolver, $this->dispatcher, $root.'/archive');
+        $handler = new Handler($resolver, $this->createStub(EventDispatcherInterface::class), $root.'/archive');
         $op = \str_repeat('ab', 16);
 
         $target = $handler->copyToArchive('default', '/a.txt', $op);
@@ -338,7 +329,7 @@ class HandlerTest extends TestCase
 
     public function testCopyToArchiveRejectsUnsafeInput(): void
     {
-        $handler = new Handler(new StorageResolver(), $this->dispatcher, \sys_get_temp_dir().'/file_bundle_archive_bad');
+        $handler = new Handler(new StorageResolver(), $this->createStub(EventDispatcherInterface::class), \sys_get_temp_dir().'/file_bundle_archive_bad');
 
         try {
             $handler->copyToArchive('default', '/a.txt', '../evil');
@@ -358,7 +349,7 @@ class HandlerTest extends TestCase
 
         $resolver = new StorageResolver();
         $resolver->add('default', new \ChamberOrchestra\FileBundle\Storage\FileSystemStorage($root.'/store'));
-        (new Handler($resolver, $this->dispatcher, $root.'/archive'))->archive('default', '/a.txt', \str_repeat('cd', 16));
+        (new Handler($resolver, $this->createStub(EventDispatcherInterface::class), $root.'/archive'))->archive('default', '/a.txt', \str_repeat('cd', 16));
 
         self::assertSame('payload', \file_get_contents($root.'/archive/'.\str_repeat('cd', 16).'/a.txt'));
         self::assertFileDoesNotExist($root.'/store/a.txt');
@@ -366,19 +357,20 @@ class HandlerTest extends TestCase
 
     public function testUploadRejectsActiveContentUnlessTheStorageAllowsIt(): void
     {
+        $storage = $this->createMock(StorageInterface::class);
         $tmpFile = \tempnam(\sys_get_temp_dir(), 'test');
         \file_put_contents($tmpFile, '<!DOCTYPE html><html><script>alert(1)</script></html>');
         $file = new UploadedFile($tmpFile, 'page.html', 'text/html', null, true);
         $entity = new \stdClass();
 
-        $this->metadata->method('getFieldValue')->with($entity, 'file')->willReturn($file);
-        $this->storage->expects(self::never())->method('upload');
+        $metadata = $this->metadata($entity, 'file', $file);
+        $storage->expects(self::never())->method('upload');
 
         $this->expectException(RuntimeException::class);
         $this->expectExceptionMessage('active content');
 
         try {
-            $this->handler->upload($this->metadata, $entity, 'filePath');
+            $this->handler($storage)->upload($metadata, $entity, 'filePath');
         } finally {
             @\unlink($tmpFile);
         }
@@ -386,19 +378,20 @@ class HandlerTest extends TestCase
 
     public function testUploadAcceptsActiveContentWhenStorageIsAllowed(): void
     {
+        $storage = $this->createMock(StorageInterface::class);
         $tmpFile = \tempnam(\sys_get_temp_dir(), 'test');
         \file_put_contents($tmpFile, '<!DOCTYPE html><html></html>');
         $file = new UploadedFile($tmpFile, 'page.html', 'text/html', null, true);
         $entity = new \stdClass();
 
         $resolver = new StorageResolver();
-        $resolver->add('default', $this->storage);
-        $handler = new Handler($resolver, $this->dispatcher, '/tmp/x', ['default']);
+        $resolver->add('default', $storage);
+        $handler = new Handler($resolver, $this->createStub(EventDispatcherInterface::class), '/tmp/x', ['default']);
 
-        $this->metadata->method('getFieldValue')->with($entity, 'file')->willReturn($file);
-        $this->storage->expects(self::once())->method('upload')->willReturn('/test/page.html');
+        $metadata = $this->metadata($entity, 'file', $file);
+        $storage->expects(self::once())->method('upload')->willReturn('/test/page.html');
 
-        $handler->upload($this->metadata, $entity, 'filePath');
+        $handler->upload($metadata, $entity, 'filePath');
 
         @\unlink($tmpFile);
     }
@@ -412,7 +405,7 @@ class HandlerTest extends TestCase
         $resolver = new StorageResolver();
         $resolver->add('v', $storage);
         $events = new \ArrayObject();
-        $dispatcher = $this->createMock(EventDispatcherInterface::class);
+        $dispatcher = $this->createStub(EventDispatcherInterface::class);
         $dispatcher->method('dispatch')->willReturnCallback(static function (object $e) use ($events): object {
             $events[] = $e;
 
@@ -434,7 +427,7 @@ class HandlerTest extends TestCase
     public function testLostOwnershipPropagatesAndSkipsThePostRemoveEvent(): void
     {
         [$handler, $storage, $events] = $this->versionedHandler();
-        $storage->method('removeIfVersion')->willThrowException(new OwnershipLostException('replaced'));
+        $storage->expects(self::once())->method('removeIfVersion')->with('/root/a.txt', 'v1')->willThrowException(new OwnershipLostException('replaced'));
 
         try {
             $handler->remove(new \stdClass(), 'v', '/a.txt', null, 'v1');
@@ -466,7 +459,7 @@ class HandlerTest extends TestCase
     public function testCopyToArchiveLeavesNothingWhenTheObjectWasReplaced(): void
     {
         [$handler, $storage] = $this->versionedHandler();
-        $storage->method('downloadIfVersion')->willReturnCallback(static function (string $path, string $target): void {
+        $storage->expects(self::once())->method('downloadIfVersion')->willReturnCallback(static function (string $path, string $target): void {
             \file_put_contents($target, 'replacement');
 
             throw new OwnershipLostException('replaced');
@@ -484,11 +477,13 @@ class HandlerTest extends TestCase
 
     public function testStorageWithoutVersionCapabilityKeepsTheUnconditionalRemoval(): void
     {
-        $this->storage->method('resolvePath')->willReturn('/root/a.txt');
-        $this->storage->expects(self::once())->method('remove')->with('/root/a.txt');
+        $storage = $this->createMock(StorageInterface::class);
+        $handler = $this->handler($storage);
+        $storage->expects(self::once())->method('resolvePath')->willReturn('/root/a.txt');
+        $storage->expects(self::once())->method('remove')->with('/root/a.txt');
 
-        self::assertFalse($this->handler->isVersioned('default'));
-        self::assertNull($this->handler->version('default', '/a.txt'));
-        $this->handler->discard('default', '/a.txt', 'ignored');
+        self::assertFalse($handler->isVersioned('default'));
+        self::assertNull($handler->version('default', '/a.txt'));
+        $handler->discard('default', '/a.txt', 'ignored');
     }
 }

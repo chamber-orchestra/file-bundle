@@ -21,7 +21,7 @@ class StorageResolverTest extends TestCase
     public function testAddAndGetReturnsStorage(): void
     {
         $resolver = new StorageResolver();
-        $storage = $this->createMock(StorageInterface::class);
+        $storage = $this->createStub(StorageInterface::class);
 
         $resolver->add('concert_hall', $storage);
 
@@ -31,7 +31,7 @@ class StorageResolverTest extends TestCase
     public function testGetThrowsForUnknownStorage(): void
     {
         $resolver = new StorageResolver();
-        $resolver->add('default', $this->createMock(StorageInterface::class));
+        $resolver->add('default', $this->createStub(StorageInterface::class));
 
         $this->expectException(InvalidArgumentException::class);
         $this->expectExceptionMessage('Storage "backstage" is not registered');
@@ -46,14 +46,14 @@ class StorageResolverTest extends TestCase
         $this->expectException(InvalidArgumentException::class);
         $this->expectExceptionMessage('Storage name must not be empty');
 
-        $resolver->add('', $this->createMock(StorageInterface::class));
+        $resolver->add('', $this->createStub(StorageInterface::class));
     }
 
     public function testMultipleStoragesCanBeRegistered(): void
     {
         $resolver = new StorageResolver();
-        $public = $this->createMock(StorageInterface::class);
-        $secure = $this->createMock(StorageInterface::class);
+        $public = $this->createStub(StorageInterface::class);
+        $secure = $this->createStub(StorageInterface::class);
 
         $resolver->add('public', $public);
         $resolver->add('secure', $secure);
@@ -65,8 +65,8 @@ class StorageResolverTest extends TestCase
     public function testAddOverwritesExistingStorage(): void
     {
         $resolver = new StorageResolver();
-        $first = $this->createMock(StorageInterface::class);
-        $second = $this->createMock(StorageInterface::class);
+        $first = $this->createStub(StorageInterface::class);
+        $second = $this->createStub(StorageInterface::class);
 
         $resolver->add('default', $first);
         $resolver->add('default', $second);

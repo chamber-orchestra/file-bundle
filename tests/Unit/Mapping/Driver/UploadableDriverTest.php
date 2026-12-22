@@ -115,7 +115,7 @@ class UploadableDriverTest extends TestCase
         }
 
         $classMetadata = $this->createClassMetadata(InvalidStrategyEntity::class);
-        $metadata = $this->createMock(ExtensionMetadataInterface::class);
+        $metadata = $this->createStub(ExtensionMetadataInterface::class);
         $metadata->method('getOriginMetadata')->willReturn($classMetadata);
         $metadata->method('getName')->willReturn(InvalidStrategyEntity::class);
 
@@ -149,7 +149,7 @@ class UploadableDriverTest extends TestCase
         }
 
         $classMetadata = $this->createClassMetadata(MissingMappedByEntity::class);
-        $metadata = $this->createMock(ExtensionMetadataInterface::class);
+        $metadata = $this->createStub(ExtensionMetadataInterface::class);
         $metadata->method('getOriginMetadata')->willReturn($classMetadata);
         $metadata->method('getName')->willReturn(MissingMappedByEntity::class);
 

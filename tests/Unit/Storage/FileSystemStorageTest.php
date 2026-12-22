@@ -42,7 +42,7 @@ class FileSystemStorageTest extends TestCase
         \file_put_contents($tmpFile, 'content');
         $file = new File($tmpFile);
 
-        $namingStrategy = $this->createMock(NamingStrategyInterface::class);
+        $namingStrategy = $this->createStub(NamingStrategyInterface::class);
         $namingStrategy->method('name')->willReturn('renamed.txt');
 
         $relativePath = $this->storage->upload($file, $namingStrategy);
@@ -58,7 +58,7 @@ class FileSystemStorageTest extends TestCase
         \file_put_contents($tmpFile, 'second');
 
         // a naming strategy that lost the race: it hands out a name that is already taken
-        $namingStrategy = $this->createMock(NamingStrategyInterface::class);
+        $namingStrategy = $this->createStub(NamingStrategyInterface::class);
         $namingStrategy->method('name')->willReturn('doc.pdf');
 
         $relativePath = $this->storage->upload(new File($tmpFile), $namingStrategy);
@@ -74,7 +74,7 @@ class FileSystemStorageTest extends TestCase
         \file_put_contents($tmpFile, 'content');
         $file = new File($tmpFile);
 
-        $namingStrategy = $this->createMock(NamingStrategyInterface::class);
+        $namingStrategy = $this->createStub(NamingStrategyInterface::class);
         $namingStrategy->method('name')->willReturn('file.txt');
 
         $result = $this->storage->upload($file, $namingStrategy, '');
@@ -88,7 +88,7 @@ class FileSystemStorageTest extends TestCase
         \file_put_contents($tmpFile, 'content');
         $file = new File($tmpFile);
 
-        $namingStrategy = $this->createMock(NamingStrategyInterface::class);
+        $namingStrategy = $this->createStub(NamingStrategyInterface::class);
         $namingStrategy->method('name')->willReturn('file.txt');
 
         $result = $this->storage->upload($file, $namingStrategy, 'avatars');
@@ -174,7 +174,7 @@ class FileSystemStorageTest extends TestCase
         \file_put_contents($tmpFile, 'content');
         $file = new File($tmpFile);
 
-        $namingStrategy = $this->createMock(NamingStrategyInterface::class);
+        $namingStrategy = $this->createStub(NamingStrategyInterface::class);
         $namingStrategy->method('name')->willReturn('../etc/passwd');
 
         $this->expectException(RuntimeException::class);
@@ -189,7 +189,7 @@ class FileSystemStorageTest extends TestCase
         \file_put_contents($tmpFile, 'content');
         $file = new File($tmpFile);
 
-        $namingStrategy = $this->createMock(NamingStrategyInterface::class);
+        $namingStrategy = $this->createStub(NamingStrategyInterface::class);
         $namingStrategy->method('name')->willReturn('..\\etc\\passwd');
 
         $this->expectException(RuntimeException::class);
@@ -204,7 +204,7 @@ class FileSystemStorageTest extends TestCase
         \file_put_contents($tmpFile, 'content');
         $file = new File($tmpFile);
 
-        $namingStrategy = $this->createMock(NamingStrategyInterface::class);
+        $namingStrategy = $this->createStub(NamingStrategyInterface::class);
         $namingStrategy->method('name')->willReturn('..malicious.txt');
 
         $this->expectException(RuntimeException::class);
