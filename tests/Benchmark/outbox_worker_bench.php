@@ -4,10 +4,11 @@ declare(strict_types=1);
 
 /*
  * Benchmark (not a PHPUnit test, no thresholds): inline vs worker-only outbox.
- * usage: php tests/Benchmark/outbox_worker_bench.php <inline|worker> <scenario: latency|memory> [N=200] [delayMs=20]
+ * usage: php tests/Benchmark/outbox_worker_bench.php <inline|worker> <scenario: latency|memory|budget> [N=200] [delayMs=20] [budgetMs=10]
  *  latency: p50/p95 of em->flush() of a replace and of a delete with a storage removal latency of delayMs;
  *           worker mode also reports queue age (flush -> the worker starts the removal) and the time to
  *           invalidation (flush -> FileInvalidationEvent) when the worker runs after a 200 ms pause.
+ *  budget:  timed drain of N committed replacements with delayed removals, then an unbounded drain without the delay.
  *  memory:  N rows written in one long-lived process (outer transaction open, em cleared each time) and then
  *           drained by repeated drainAll() calls of one process: memory after gc, per 1/4 of the rows.
  */
@@ -115,7 +116,7 @@ if ('latency' === $scenario) {
     return;
 }
 
-// memory: rows are written while an outer transaction stays open (a long-lived process that wraps work in one transaction)
+// memory and budget: rows are written while an outer transaction stays open (a long-lived process that wraps work in one transaction)
 $mem = static function (): float {
     \gc_collect_cycles();
 
@@ -138,6 +139,21 @@ for ($i = 0; $i < $n; ++$i) {
 }
 $conn->commit();
 $rows = (int) $conn->fetchOne('SELECT COUNT(*) FROM chamber_file_outbox');
+if ('budget' === $scenario) {
+    $budgetMs = (float) ($argv[5] ?? 10);
+    $storage->removeDelayUs = $delayMs * 1000;
+    $started = \hrtime(true);
+    $completed = $outbox->drainAll($conn, maxSeconds: $budgetMs / 1000);
+    $elapsedMs = (\hrtime(true) - $started) / 1e6;
+    $storage->removeDelayUs = 0;
+    $remaining = $outbox->drainAll($conn);
+    if ($rows !== $n || $completed + $remaining !== $rows) {
+        throw new RuntimeException('The two drains did not account for all enqueued rows.');
+    }
+    echo \json_encode(\compact('mode', 'rows', 'budgetMs', 'delayMs', 'elapsedMs', 'completed', 'remaining'), \JSON_THROW_ON_ERROR), "\n";
+
+    return;
+}
 $samples['after_commit'] = $mem();
 $done = 0;
 $loop = 0;

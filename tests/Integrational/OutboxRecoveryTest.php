@@ -22,6 +22,7 @@ use ChamberOrchestra\FileBundle\Storage\StorageResolver;
 use Doctrine\DBAL\Connection;
 use Doctrine\ORM\EntityManagerInterface;
 use Doctrine\ORM\Tools\SchemaTool;
+use PHPUnit\Framework\Attributes\DataProvider;
 use Symfony\Bundle\FrameworkBundle\Test\KernelTestCase;
 use Symfony\Component\Console\Tester\CommandTester;
 use Symfony\Component\HttpFoundation\File\UploadedFile;
@@ -590,18 +591,55 @@ class OutboxRecoveryTest extends KernelTestCase
         self::assertCount(130, $this->invalidated);
     }
 
-    public function testRequestPathDrainStopsAtItsTimeBudget(): void
+    public function testExpiredRequestBudgetLeavesAllRowsForTheWorker(): void
     {
         $outbox = new Outbox(self::getContainer()->get(Handler::class), null, 0.0);
         $this->conn()->beginTransaction();
-        for ($i = 0; $i < 130; ++$i) {
+        for ($i = 0; $i < 2; ++$i) {
             \file_put_contents($this->uploadPath.'/f'.$i, 'x');
             $outbox->enqueue($this->conn(), Outbox::REMOVE, 'default', new \stdClass(), \stdClass::class, '/f'.$i);
         }
         $this->conn()->commit();
         $outbox->drainWritten();
 
-        self::assertSame(30, $this->rows()); // one batch of 100, the rest is left for the next drain
+        self::assertSame(2, $this->rows());
+        self::assertSame(0, $this->storage->removes);
+        self::assertSame(0, $outbox->drainAll($this->conn(), maxRows: -1));
+        self::assertSame(2, $outbox->drainAll($this->conn()));
+    }
+
+    public static function firstRemovalOutcomes(): iterable
+    {
+        yield 'completed' => [0];
+        yield 'rescheduled' => [1];
+    }
+
+    #[DataProvider('firstRemovalOutcomes')]
+    public function testDrainChecksTheDeadlineBeforeTheNextClaim(int $failures): void
+    {
+        $outbox = $this->outbox();
+        $connection = $this->conn();
+        $connection->beginTransaction();
+        for ($i = 0; $i < 3; ++$i) {
+            \file_put_contents($this->uploadPath.'/slow'.$i, 'x');
+            $outbox->enqueue($connection, Outbox::REMOVE, 'default', new \stdClass(), \stdClass::class, '/slow'.$i);
+        }
+        $connection->commit();
+
+        // The first claim runs past the budget. It must finish or enter backoff without leasing another row.
+        $this->storage->removeDelayUs = 120_000;
+        $this->storage->failRemove = $failures;
+        $now = \time();
+        self::assertSame(1 - $failures, $outbox->drainAll($connection, $now, maxSeconds: 0.1));
+        self::assertSame(1, $this->storage->removes);
+        self::assertSame(0, (int) $connection->fetchOne('SELECT COUNT(*) FROM chamber_file_outbox WHERE locked_until <> 0'));
+        self::assertSame(2 + $failures, $this->rows());
+
+        $this->storage->removeDelayUs = 0;
+        self::assertSame(2, $outbox->drainAll($connection, $now));
+        self::assertSame($failures, $outbox->drainAll($connection, $now + 60));
+        self::assertSame(0, $this->rows());
+        self::assertCount(3, $this->invalidated);
     }
 
     public function testDrainAllStopsAtItsRowBudget(): void

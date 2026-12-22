@@ -402,13 +402,22 @@ written to the `chamber_file_outbox` table inside the flush transaction, so a ro
 `$em->beginTransaction()` included) leaves no row and the file stays untouched. Rows are processed only outside a
 transaction, idempotently:
 
-- right after a flush that committed (no outer transaction): batch after batch (100 rows each) within a budget of
-  1000 rows or 5 seconds, so a request is never held for long; the rest of a larger backlog is left to the next
-  flush/terminate drain or the command;
+- right after a flush that committed (no outer transaction), in batches of up to 100 IDs. Each connection has a
+  budget of 1000 attempted rows or 5 seconds per drain. The next drain or the command picks up remaining rows.
 - at `kernel.terminate` / `console.terminate` for rows written inside an outer transaction that was committed later
   (best effort, free when nothing was written);
 - by `bin/console chamber:file:outbox:process [--connection=name]` — run it from cron/supervisor as the guaranteed
   path and for retries.
+
+`Outbox::drainAll()` checks a monotonic deadline before each batch and each row claim. A non-positive
+`maxSeconds` or `maxRows` starts no work. A claim already in progress can exceed the time budget because the
+operation must finish or be scheduled for retry. The command runs without either budget. For slow storage,
+`outbox_worker_only` keeps cleanup off the request path.
+
+To measure this behavior in a test checkout, run
+`php tests/Benchmark/outbox_worker_bench.php inline budget 100 2 10` with `FILE_TEST_DB_URL` unset.
+The benchmark uses a disposable SQLite database and 100 replacements, with 2 ms of simulated storage latency
+and a 10 ms budget. It times the first drain and verifies that an unrestricted second drain completes the rest.
 
 A storage failure is logged (`LoggerInterface`) and retried with exponential backoff (30 s doubling up to 1 h);
 `attempts` and `last_error` are kept in the row.

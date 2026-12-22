@@ -51,7 +51,7 @@ final class Outbox implements ResetInterface
     public function __construct(
         private readonly Handler $handler,
         private readonly ?LoggerInterface $logger = null,
-        /** wall-clock budget of one request-path drain; a seam for tests, the default is the production value */
+        /** elapsed-time budget of one request-path drain; a seam for tests, the default is the production value */
         private readonly float $requestMaxSeconds = self::REQUEST_MAX_SECONDS,
         // opt-in: rows are only written; nothing is drained or remembered in this process, the command does the cleanup
         private readonly bool $workerOnly = false,
@@ -145,7 +145,7 @@ final class Outbox implements ResetInterface
 
     /**
      * Processes the rows written by this process once their connection is outside a transaction: batch after batch
-     * within a budget (so a request is never held for long); what is left is done by the next drain or the command.
+     * within a budget. An in-flight operation finishes even when the budget expires.
      */
     public function drainWritten(): void
     {
@@ -187,18 +187,22 @@ final class Outbox implements ResetInterface
     /**
      * Processes batch after batch until no due row is left (rows that failed are not due until their backoff
      * ends) and returns the number of operations completed. Optionally stops after $maxRows attempted rows or
-     * $maxSeconds (checked between batches).
+     * $maxSeconds (checked before each claim). A non-positive budget starts no work.
      */
     public function drainAll(Connection $connection, ?int $now = null, ?int $maxRows = null, ?float $maxSeconds = null): int
     {
-        $started = \microtime(true);
+        $deadlineNs = null === $maxSeconds ? null : \hrtime(true) + $maxSeconds * 1e9;
         $left = $maxRows ?? \PHP_INT_MAX;
         $total = 0;
-        do {
-            [$attempted, $done] = $this->batch($connection, $now, \min(100, $left));
+        while ($left > 0 && (null === $deadlineNs || \hrtime(true) < $deadlineNs)) {
+            [$attempted, $done] = $this->batch($connection, $now, \min(100, $left), $deadlineNs);
+            if (0 === $attempted) {
+                break;
+            }
+
             $total += $done;
             $left -= $attempted;
-        } while ($attempted > 0 && $left > 0 && (null === $maxSeconds || \microtime(true) - $started < $maxSeconds));
+        }
 
         return $total;
     }
@@ -206,7 +210,7 @@ final class Outbox implements ResetInterface
     /**
      * @return array{int, int} rows attempted, rows completed
      */
-    private function batch(Connection $connection, ?int $now, int $limit): array
+    private function batch(Connection $connection, ?int $now, int $limit, ?float $deadlineNs = null): array
     {
         if ($connection->getTransactionNestingLevel() > 0) {
             return [0, 0];
@@ -220,6 +224,11 @@ final class Outbox implements ResetInterface
 
         $attempted = $done = 0;
         foreach ($rows as $id) {
+            // Check before taking the lease. A claimed row must be completed or rescheduled.
+            if (null !== $deadlineNs && \hrtime(true) >= $deadlineNs) {
+                break;
+            }
+
             // atomic claim: a concurrent drainer gets 0 affected rows and skips the row; the row may have changed
             // (processed, failed into backoff) since the id was selected, hence the same conditions again
             $claimed = $connection->executeStatement(
