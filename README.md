@@ -409,6 +409,10 @@ transaction, idempotently:
 - by `bin/console chamber:file:outbox:process [--connection=name]` — run it from cron/supervisor as the guaranteed
   path and for retries.
 
+Versioned filesystem archives compare the open source handle's inode and size to the recorded identity before
+opening the destination. Matching metadata still requires a full content hash check. The copy uses one read
+buffer of at most 256 KiB and discards the partial file if the final identity differs.
+
 `Outbox::drainAll()` checks a monotonic deadline before each batch and each row claim. A non-positive
 `maxSeconds` or `maxRows` starts no work. A claim already in progress can exceed the time budget because the
 operation must finish or be scheduled for retry. The command runs without either budget. For slow storage,

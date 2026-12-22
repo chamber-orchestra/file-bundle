@@ -225,7 +225,14 @@ readonly class FileSystemStorage implements StorageInterface, VersionAwareStorag
             throw \file_exists($sourcePath) ? new RuntimeException(\sprintf('Cannot open "%s".', $sourcePath)) : new OwnershipLostException(\sprintf('"%s" does not exist.', $sourcePath));
         }
 
-        // the identity is taken from the handle that is read, not from the name: the copy is of that very file
+        // A different inode or size already disproves ownership. Check the opened handle before creating a copy.
+        $stat = \fstat($in);
+        if (false === $stat || !\str_starts_with($version, self::identity($stat['ino'], $stat['size'], ''))) {
+            \fclose($in);
+
+            throw new OwnershipLostException(\sprintf('The file "%s" is not the one the operation was recorded for.', $sourcePath));
+        }
+
         $out = @\fopen($targetPath, 'wb');
         if (false === $out) {
             \fclose($in);
@@ -233,10 +240,10 @@ readonly class FileSystemStorage implements StorageInterface, VersionAwareStorag
             throw new RuntimeException(\sprintf('Cannot write "%s".', $targetPath));
         }
 
-        $stat = \fstat($in);
         $hash = \hash_init('xxh128');
+        $chunkSize = \min(256 * 1024, \max(8192, $stat['size']));
         while (!\feof($in)) {
-            $chunk = \fread($in, 1 << 20);
+            $chunk = \fread($in, $chunkSize);
             if (false === $chunk || (\strlen($chunk) > 0 && \strlen($chunk) !== \fwrite($out, $chunk))) {
                 \fclose($in);
                 \fclose($out);
@@ -245,11 +252,12 @@ readonly class FileSystemStorage implements StorageInterface, VersionAwareStorag
                 throw new RuntimeException(\sprintf('Failed to copy file from "%s" to "%s".', $sourcePath, $targetPath));
             }
             \hash_update($hash, $chunk);
+            unset($chunk); // Release the buffer before allocating the next one.
         }
         \fclose($in);
         \fclose($out);
 
-        if (false === $stat || self::identity($stat['ino'], $stat['size'], \hash_final($hash)) !== $version) {
+        if (self::identity($stat['ino'], $stat['size'], \hash_final($hash)) !== $version) {
             @\unlink($targetPath);
 
             throw new OwnershipLostException(\sprintf('The file "%s" is not the one the operation was recorded for.', $sourcePath));

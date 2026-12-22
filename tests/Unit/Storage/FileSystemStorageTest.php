@@ -11,6 +11,7 @@ declare(strict_types=1);
 
 namespace Tests\Unit\Storage;
 
+use ChamberOrchestra\FileBundle\Exception\OwnershipLostException;
 use ChamberOrchestra\FileBundle\Exception\RuntimeException;
 use ChamberOrchestra\FileBundle\NamingStrategy\NamingStrategyInterface;
 use ChamberOrchestra\FileBundle\Storage\FileSystemStorage;
@@ -243,6 +244,48 @@ class FileSystemStorageTest extends TestCase
         self::assertSame('downloaded content', \file_get_contents($targetPath));
         // Source file should still exist
         self::assertFileExists($sourceFile);
+    }
+
+    public function testVersionedDownloadRejectsChangedSizeBeforeOpeningTheDestination(): void
+    {
+        $source = $this->uploadPath.'/source';
+        \file_put_contents($source, 'a');
+        $version = $this->storage->version($source);
+        \file_put_contents($source, 'longer');
+
+        // This directory is deliberately unwritable as a file. Losing ownership takes precedence.
+        $this->expectException(OwnershipLostException::class);
+        $this->storage->downloadIfVersion('/source', $this->uploadPath, $version);
+    }
+
+    public function testVersionedDownloadStillChecksContentForSameSizeAndInode(): void
+    {
+        $source = $this->uploadPath.'/source';
+        $target = $this->uploadPath.'/target';
+        \file_put_contents($source, 'abc');
+        $version = $this->storage->version($source);
+        \file_put_contents($source, 'xyz');
+
+        try {
+            $this->storage->downloadIfVersion('/source', $target, $version);
+            self::fail('The content changed.');
+        } catch (OwnershipLostException) {
+            self::assertFileDoesNotExist($target);
+        }
+    }
+
+    public function testVersionedDownloadUsesBoundedMemoryAndPreservesAllBytes(): void
+    {
+        $source = $this->uploadPath.'/source';
+        $target = $this->uploadPath.'/target';
+        \file_put_contents($source, \str_repeat('abcd', 1024 * 1024).'tail');
+        $version = $this->storage->version($source);
+        \memory_reset_peak_usage();
+        $before = \memory_get_usage();
+        $this->storage->downloadIfVersion('/source', $target, $version);
+        $peak = \memory_get_peak_usage() - $before;
+        self::assertSame(\hash_file('sha256', $source), \hash_file('sha256', $target));
+        self::assertLessThan(512 * 1024, $peak);
     }
 
     public function testDownloadThrowsWhenSourceDoesNotExist(): void

@@ -156,3 +156,7 @@ Bundle configuration key is `chamber_orchestra_file`. Storages are defined under
 ## Upload policy
 
 `Util/ActiveContent` detects HTML/SVG/JS/server scripts. `Handler::upload()` refuses them unless the storage has `allow_active_content: true`; `FileType` rejects them unless `allow_active_content` is set and always carries a `File` constraint (`max_size`, `extensions`, `mime_types`). `S3Storage::upload()` uses `If-None-Match: *` and renames on collision; `FileSystemStorage::upload()` reserves the name with an exclusive create. `http.forbid_reuse` (S3) is independent of the timeouts.
+
+### Versioned filesystem copies
+
+In FileSystemStorage::downloadIfVersion(), inspect the open handle before creating the destination, release each bounded read buffer before the next iteration, and keep the final hash comparison even for an identical inode and size. Run FileSystemStorageTest for the copy and ownership regressions.
