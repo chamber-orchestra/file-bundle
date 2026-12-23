@@ -27,6 +27,12 @@ Supports local filesystem and Amazon S3 storage backends, multiple named storage
 - **Symfony Form integration** — compound FileType with delete checkbox and file preservation
 - **Symfony Serializer integration** — normalizes files to absolute URLs
 
+## 8.2.8 — Cleanup and archive writes
+
+PostgreSQL cleanup workers claim outbox entries with RETURNING and check the deadline before each claim. Archive writes use bounded buffers and reject a source whose file identity changed before writing.
+
+[Changes since v8.2.7](https://github.com/chamber-orchestra/file-bundle/compare/v8.2.7...v8.2.8)
+
 ## Requirements
 
 - PHP 8.5+

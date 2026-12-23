@@ -161,3 +161,7 @@ Bundle configuration key is `chamber_orchestra_file`. Storages are defined under
 ### Versioned filesystem copies
 
 In FileSystemStorage::downloadIfVersion(), inspect the open handle before creating the destination, release each bounded read buffer before the next iteration, and keep the final hash comparison even for an identical inode and size. Run FileSystemStorageTest for the copy and ownership regressions.
+
+## Regression checks for 8.2.8
+
+Exercise `OutboxRecoveryTest` with a dedicated `FILE_TEST_DB_URL` and run `FileSystemStorageTest`. Check retries, expired worker deadlines and a replaced source file. A successful inline removal must be recorded only once.
